@@ -1,0 +1,31 @@
+# Binaries & build artifacts
+/relay
+/bin/
+*.exe
+*.test
+*.out
+
+# Local data, backups & secrets
+/data/
+/backups/
+*.db
+*.db-shm
+*.db-wal
+*.key
+*.log
+*.bak
+*.local.yaml
+configs/relay.yaml
+.env
+.env.*
+
+# Frontend dependencies & build
+web/node_modules/
+web/.svelte-kit/
+web/build/*
+!web/build/.gitkeep
+
+# OS & editor files
+.DS_Store
+.idea/
+.vscode/

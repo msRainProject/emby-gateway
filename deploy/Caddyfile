@@ -1,0 +1,46 @@
+# Relay (Emby Federation Gateway) — Example Caddy v2 Configuration
+#
+# Prerequisites:
+#   1. Replace relay.example.com with your actual domain pointing to this server.
+#   2. Ensure /etc/relay/relay.yaml sets:
+#        server:
+#          listen_addr: "127.0.0.1:8096"
+#          public_url: "https://relay.example.com"
+#        security:
+#          trusted_proxies:
+#            - "127.0.0.1/32"
+#            - "::1/128"
+#      If Caddy runs on a separate host, add Caddy's LAN IP/CIDR to
+#      security.trusted_proxies in /etc/relay/relay.yaml (never trust 0.0.0.0/0).
+#   3. If Caddy itself sits behind another proxy/CDN (e.g. Cloudflare), configure
+#      Caddy's global `servers { trusted_proxies ... }` and use {client_ip}
+#      instead of {remote_host}.
+
+relay.example.com {
+	# Streaming-safe reverse proxy to local Relay instance.
+	# Do NOT enable response compression for video streams; Caddy skips
+	# uncompressible media types automatically when `encode` is omitted.
+	reverse_proxy 127.0.0.1:8096 {
+		# Flush immediately so video streams (Range/206) and SSE (/api/v1/events)
+		# are never buffered in proxy memory.
+		flush_interval -1
+
+		# Forward verified client IP and original scheme to Relay.
+		# Using {remote_host} at an internet-facing Caddy edge prevents untrusted
+		# clients from spoofing X-Forwarded-For / X-Real-IP headers.
+		header_up Host {host}
+		header_up X-Real-IP {remote_host}
+		header_up X-Forwarded-For {remote_host}
+		header_up X-Forwarded-Proto {scheme}
+		header_up -Forwarded
+		header_up -CF-Connecting-IP
+		header_up -True-Client-IP
+
+		transport http {
+			dial_timeout 10s
+			response_header_timeout 30s
+			read_buffer 65536
+			write_buffer 65536
+		}
+	}
+}

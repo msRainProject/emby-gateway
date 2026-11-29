@@ -1,0 +1,49 @@
+server:
+  listen_addr: "127.0.0.1:8096"
+  public_url: "https://relay.example.com"
+  server_name: "Relay Gateway"
+  # Read header timeout protects against Slowloris without capping video stream duration.
+  read_header_timeout: "15s"
+  idle_timeout: "120s"
+  shutdown_timeout: "20s"
+
+storage:
+  db_path: "./data/relay.db"
+
+security:
+  # Master key MUST live outside SQLite. Alternatively set RELAY_MASTER_KEY env var (64 hex chars or 32-byte base64).
+  master_key_file: "./data/master.key"
+  # Trusted reverse proxies (Caddy / Nginx / Cloudflare CIDRs). Forwarded headers from untrusted peers are stripped.
+  trusted_proxies:
+    - "127.0.0.1/32"
+    - "::1/128"
+  # Mask client IP addresses in audit logs and system logs (e.g. /24 for IPv4, /48 for IPv6).
+  mask_log_ips: true
+  # Login brute-force protection.
+  login_rate_limit_per_min: 15
+  session_idle_timeout: "3m"
+  web_token_ttl: "72h"
+  emby_token_ttl: "720h"
+
+transport:
+  # Global default video transport mode: auto (Smart Auto), redirect (Direct Redirect), or proxy (Proxy Pass).
+  default_mode: "auto"
+  # Maximum redirect hops inspected per stream request (hard cap 10).
+  max_redirect_hops: 6
+  # Maximum bytes read per transport diagnostic Range probe (default 1 MiB).
+  probe_max_bytes: 1048576
+  probe_timeout: "12s"
+  check_cache_ttl: "24h"
+  # Client names (case-insensitive substring) forced to Proxy Pass even when upstream supports redirect.
+  disabled_clients: []
+
+logging:
+  level: "info" # debug, info, warn, error
+  format: "text" # text or json
+
+metrics:
+  flush_interval: "15s"
+
+cache:
+  default_ttl: "60s"
+  max_entries: 4096

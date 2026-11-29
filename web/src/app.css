@@ -1,0 +1,323 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@layer base {
+  :root {
+    --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "Segoe UI", Roboto, sans-serif;
+    --font-mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    color-scheme: light;
+  }
+
+  .dark {
+    color-scheme: dark;
+  }
+
+  html,
+  body {
+    font-family: var(--font-sans);
+    background-color: #f6f7f9;
+    color: #09090b;
+    font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  .dark body,
+  html.dark {
+    background-color: #09090b;
+    color: #fafafa;
+  }
+
+  code,
+  pre,
+  .font-mono {
+    font-family: var(--font-mono);
+  }
+}
+
+/* Tabular numbers utility for metrics, IPs, latencies, quotas, and timestamps */
+.tnum {
+  font-variant-numeric: tabular-nums;
+}
+
+/*
+ * Restrained Apple Liquid Glass surfaces.
+ * Used ONLY on floating navigation bars, top toolbars, segmented controls,
+ * modals, slide-over drawers, and mobile bottom navigation.
+ */
+.glass-surface {
+  background: rgba(255, 255, 255, 0.76);
+  backdrop-filter: blur(20px) saturate(160%);
+  -webkit-backdrop-filter: blur(20px) saturate(160%);
+  border: 1px solid rgba(255, 255, 255, 0.75);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.85),
+    0 1px 2px rgba(9, 9, 11, 0.04),
+    0 10px 28px -12px rgba(9, 9, 11, 0.12);
+}
+
+.dark .glass-surface {
+  background: rgba(20, 20, 23, 0.74);
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.08),
+    0 1px 2px rgba(0, 0, 0, 0.35),
+    0 14px 36px -14px rgba(0, 0, 0, 0.65);
+}
+
+.glass-bar {
+  background: rgba(250, 250, 252, 0.78);
+  backdrop-filter: blur(20px) saturate(160%);
+  -webkit-backdrop-filter: blur(20px) saturate(160%);
+  border-bottom: 1px solid rgba(24, 24, 27, 0.08);
+  box-shadow: inset 0 -1px 0 rgba(255, 255, 255, 0.5);
+}
+
+.dark .glass-bar {
+  background: rgba(12, 12, 15, 0.76);
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  box-shadow: inset 0 -1px 0 rgba(255, 255, 255, 0.03);
+}
+
+.glass-pill {
+  background: rgba(244, 244, 245, 0.72);
+  backdrop-filter: blur(16px) saturate(150%);
+  -webkit-backdrop-filter: blur(16px) saturate(150%);
+  border: 1px solid rgba(24, 24, 27, 0.08);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.7);
+}
+
+.dark .glass-pill {
+  background: rgba(24, 24, 27, 0.72);
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
+}
+
+.glass-sheet {
+  background: rgba(255, 255, 255, 0.88);
+  backdrop-filter: blur(24px) saturate(165%);
+  -webkit-backdrop-filter: blur(24px) saturate(165%);
+  border: 1px solid rgba(24, 24, 27, 0.1);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.9),
+    0 24px 60px -16px rgba(9, 9, 11, 0.22);
+}
+
+.dark .glass-sheet {
+  background: rgba(18, 18, 21, 0.88);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.08),
+    0 24px 64px -16px rgba(0, 0, 0, 0.78);
+}
+
+/* Crisp, solid, high-contrast surfaces for tables, forms, KPIs */
+.surface-card {
+  background-color: #ffffff;
+  border: 1px solid rgba(24, 24, 27, 0.09);
+  border-radius: 0.75rem;
+  box-shadow: 0 1px 2px rgba(9, 9, 11, 0.03);
+}
+
+.dark .surface-card {
+  background-color: #111114;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.25);
+}
+
+/* Consistent crisp form inputs */
+.input-field {
+  width: 100%;
+  border-radius: 0.5rem;
+  border: 1px solid rgba(24, 24, 27, 0.14);
+  background-color: #ffffff;
+  padding: 0.5rem 0.75rem;
+  font-size: 0.875rem;
+  line-height: 1.25rem;
+  color: #09090b;
+  transition: border-color 120ms ease, box-shadow 120ms ease;
+}
+
+.input-field:focus {
+  outline: none;
+  border-color: #18181b;
+  box-shadow: 0 0 0 3px rgba(24, 24, 27, 0.08);
+}
+
+.input-field:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.dark .input-field {
+  border-color: rgba(255, 255, 255, 0.12);
+  background-color: #0c0c0f;
+  color: #fafafa;
+}
+
+.dark .input-field:focus {
+  border-color: #e4e4e7;
+  box-shadow: 0 0 0 3px rgba(255, 255, 255, 0.08);
+}
+
+/* Buttons */
+.btn-primary {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.4375rem;
+  border-radius: 0.5rem;
+  background-color: #18181b;
+  color: #fafafa;
+  padding: 0.5rem 0.875rem;
+  font-size: 0.8125rem;
+  font-weight: 500;
+  line-height: 1.25rem;
+  border: 1px solid transparent;
+  transition: background-color 120ms ease, opacity 120ms ease, transform 80ms ease;
+  cursor: pointer;
+}
+
+.btn-primary:hover:not(:disabled) {
+  background-color: #27272a;
+}
+
+.btn-primary:active:not(:disabled) {
+  transform: scale(0.99);
+}
+
+.btn-primary:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.dark .btn-primary {
+  background-color: #fafafa;
+  color: #09090b;
+}
+
+.dark .btn-primary:hover:not(:disabled) {
+  background-color: #e4e4e7;
+}
+
+.btn-secondary {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.4375rem;
+  border-radius: 0.5rem;
+  background-color: #ffffff;
+  color: #18181b;
+  padding: 0.5rem 0.875rem;
+  font-size: 0.8125rem;
+  font-weight: 500;
+  line-height: 1.25rem;
+  border: 1px solid rgba(24, 24, 27, 0.14);
+  transition: background-color 120ms ease, border-color 120ms ease;
+  cursor: pointer;
+}
+
+.btn-secondary:hover:not(:disabled) {
+  background-color: #f4f4f5;
+  border-color: rgba(24, 24, 27, 0.2);
+}
+
+.btn-secondary:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.dark .btn-secondary {
+  background-color: #18181b;
+  color: #f4f4f5;
+  border-color: rgba(255, 255, 255, 0.12);
+}
+
+.dark .btn-secondary:hover:not(:disabled) {
+  background-color: #27272a;
+  border-color: rgba(255, 255, 255, 0.18);
+}
+
+.btn-danger {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.4375rem;
+  border-radius: 0.5rem;
+  background-color: rgba(225, 29, 72, 0.08);
+  color: #be123c;
+  padding: 0.4375rem 0.75rem;
+  font-size: 0.8125rem;
+  font-weight: 500;
+  line-height: 1.25rem;
+  border: 1px solid rgba(225, 29, 72, 0.22);
+  transition: background-color 120ms ease, border-color 120ms ease;
+  cursor: pointer;
+}
+
+.btn-danger:hover:not(:disabled) {
+  background-color: rgba(225, 29, 72, 0.14);
+  border-color: rgba(225, 29, 72, 0.35);
+}
+
+.btn-danger:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.dark .btn-danger {
+  background-color: rgba(244, 63, 94, 0.12);
+  color: #fda4af;
+  border-color: rgba(244, 63, 94, 0.26);
+}
+
+.dark .btn-danger:hover:not(:disabled) {
+  background-color: rgba(244, 63, 94, 0.2);
+}
+
+.btn-ghost {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.375rem;
+  border-radius: 0.5rem;
+  padding: 0.375rem 0.625rem;
+  font-size: 0.8125rem;
+  font-weight: 500;
+  color: #52525b;
+  transition: background-color 120ms ease, color 120ms ease;
+  cursor: pointer;
+}
+
+.btn-ghost:hover:not(:disabled) {
+  background-color: rgba(24, 24, 27, 0.06);
+  color: #09090b;
+}
+
+.dark .btn-ghost {
+  color: #a1a1aa;
+}
+
+.dark .btn-ghost:hover:not(:disabled) {
+  background-color: rgba(255, 255, 255, 0.07);
+  color: #fafafa;
+}
+
+/* Subtle custom scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(113, 113, 122, 0.28);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(113, 113, 122, 0.45);
+}

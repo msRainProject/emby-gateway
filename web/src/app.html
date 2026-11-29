@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="color-scheme" content="light dark" />
+    <title>Relay — Emby Federation Gateway</title>
+    <link
+      rel="icon"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%2318181b'/%3E%3Cpath d='M9 11.5h8.5a4 4 0 0 1 0 8H13l6.5 6M9 11.5v14' stroke='%23fafafa' stroke-width='2.4' stroke-linecap='round' stroke-linejoin='round' fill='none'/%3E%3C/svg%3E"
+    />
+    <script>
+      (() => {
+        try {
+          const saved = localStorage.getItem('relay_theme') || 'system';
+          const prefersDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
+          const isDark = saved === 'dark' || (saved === 'system' && prefersDark);
+          document.documentElement.classList.toggle('dark', isDark);
+          const savedLocale = localStorage.getItem('relay_locale');
+          const locale =
+            savedLocale === 'zh-CN' || savedLocale === 'en'
+              ? savedLocale
+              : (navigator.language || '').toLowerCase().startsWith('zh')
+                ? 'zh-CN'
+                : 'en';
+          document.documentElement.lang = locale;
+        } catch {}
+      })();
+    </script>
+    %sveltekit.head%
+  </head>
+  <body class="min-h-screen antialiased selection:bg-zinc-900 selection:text-zinc-50 dark:selection:bg-zinc-100 dark:selection:text-zinc-900">
+    <div style="display: contents">%sveltekit.body%</div>
+  </body>
+</html>

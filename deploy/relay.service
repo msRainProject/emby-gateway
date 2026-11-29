@@ -1,0 +1,35 @@
+[Unit]
+Description=Relay Emby Federation Gateway
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=relay
+Group=relay
+WorkingDirectory=/opt/relay
+EnvironmentFile=-/etc/relay/relay.env
+ExecStart=/opt/relay/relay -config /etc/relay/relay.yaml
+Restart=on-failure
+RestartSec=3s
+TimeoutStopSec=25s
+LimitNOFILE=65536
+
+# Security hardening (Debian 12/13)
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+UMask=0027
+ReadWritePaths=/var/lib/relay
+ReadOnlyPaths=/etc/relay
+
+[Install]
+WantedBy=multi-user.target
