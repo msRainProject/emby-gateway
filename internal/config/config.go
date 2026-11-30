@@ -23,14 +23,64 @@ type Config struct {
 	Server    ServerConfig    `yaml:"server"`
 	Storage   StorageConfig   `yaml:"storage"`
 	Security  SecurityConfig  `yaml:"security"`
+	OIDC      OIDCConfig      `yaml:"oidc"`
 	Transport TransportConfig `yaml:"transport"`
+	Search    SearchConfig    `yaml:"search"`
+	Scheduler SchedulerConfig `yaml:"scheduler"`
+	UserState UserStateConfig `yaml:"user_state"`
 	Logging   LoggingConfig   `yaml:"logging"`
 	Metrics   MetricsConfig   `yaml:"metrics"`
 	Cache     CacheConfig     `yaml:"cache"`
 }
 
+type OIDCConfig struct {
+	Enabled         bool          `yaml:"enabled"`
+	ProviderName    string        `yaml:"provider_name"`
+	Issuer          string        `yaml:"issuer"`
+	ClientID        string        `yaml:"client_id"`
+	ClientSecret    string        `yaml:"client_secret"`
+	TokenAuthMethod string        `yaml:"token_auth_method"` // client_secret_basic | client_secret_post | none
+	Scopes          string        `yaml:"scopes"`
+	RedirectURI     string        `yaml:"redirect_uri"`
+	HTTPTimeout     time.Duration `yaml:"http_timeout"`
+	StateTTL        time.Duration `yaml:"state_ttl"`
+	ExchangeTTL     time.Duration `yaml:"exchange_ttl"`
+}
+
+type UserStateConfig struct {
+	MinResumeSeconds       int  `yaml:"min_resume_seconds"`
+	PlayedThresholdPercent int  `yaml:"played_threshold_percent"`
+	UpstreamStateSync      bool `yaml:"upstream_state_sync"`
+}
+
+type SchedulerConfig struct {
+	Mode    string           `yaml:"mode"` // balanced | quality_first | speed_first | primary_first
+	Weights SchedulerWeights `yaml:"weights"`
+}
+
+type SchedulerWeights struct {
+	Quality       float64 `yaml:"quality"`
+	Compatibility float64 `yaml:"compatibility"`
+	Latency       float64 `yaml:"latency"`
+	Stability     float64 `yaml:"stability"`
+	Bandwidth     float64 `yaml:"bandwidth"`
+}
+
+type SearchConfig struct {
+	Mode                  string `yaml:"mode"` // federated
+	MaxConcurrency        int    `yaml:"max_concurrency"`
+	UpstreamTimeoutMS     int    `yaml:"upstream_timeout_ms"`
+	GracePeriodMS         int    `yaml:"grace_period_ms"`
+	TotalTimeoutMS        int    `yaml:"total_timeout_ms"`
+	CacheTTLSeconds       int    `yaml:"cache_ttl_seconds"`
+	MaxResultsPerUpstream int    `yaml:"max_results_per_upstream"`
+	BackgroundCompletion  bool   `yaml:"background_completion"`
+	Deduplication         bool   `yaml:"deduplication"`
+	FullLibraryScan       bool   `yaml:"full_library_scan"`
+}
+
 type TransportConfig struct {
-	DefaultMode     string        `yaml:"default_mode"` // auto | redirect | proxy
+	DefaultMode     string        `yaml:"default_mode"` // auto | redirect | direct | proxy (relay)
 	MaxRedirectHops int           `yaml:"max_redirect_hops"`
 	ProbeMaxBytes   int64         `yaml:"probe_max_bytes"`
 	ProbeTimeout    time.Duration `yaml:"probe_timeout"`
@@ -97,6 +147,16 @@ func Default() *Config {
 			WebTokenTTL:          72 * time.Hour,
 			EmbyTokenTTL:         720 * time.Hour,
 		},
+		OIDC: OIDCConfig{
+			Enabled:         false,
+			ProviderName:    "Identity",
+			Issuer:          "https://auth.ggto.de",
+			TokenAuthMethod: "client_secret_basic",
+			Scopes:          "openid profile email",
+			HTTPTimeout:     10 * time.Second,
+			StateTTL:        5 * time.Minute,
+			ExchangeTTL:     1 * time.Minute,
+		},
 		Transport: TransportConfig{
 			DefaultMode:     "auto",
 			MaxRedirectHops: 6,
@@ -104,6 +164,33 @@ func Default() *Config {
 			ProbeTimeout:    12 * time.Second,
 			CheckCacheTTL:   24 * time.Hour,
 			DisabledClients: []string{},
+		},
+		Search: SearchConfig{
+			Mode:                  "federated",
+			MaxConcurrency:        8,
+			UpstreamTimeoutMS:     5000,
+			GracePeriodMS:         1000,
+			TotalTimeoutMS:        6000,
+			CacheTTLSeconds:       60,
+			MaxResultsPerUpstream: 50,
+			BackgroundCompletion:  true,
+			Deduplication:         true,
+			FullLibraryScan:       false,
+		},
+		Scheduler: SchedulerConfig{
+			Mode: "balanced",
+			Weights: SchedulerWeights{
+				Quality:       30,
+				Compatibility: 25,
+				Latency:       15,
+				Stability:     20,
+				Bandwidth:     10,
+			},
+		},
+		UserState: UserStateConfig{
+			MinResumeSeconds:       30,
+			PlayedThresholdPercent: 90,
+			UpstreamStateSync:      false,
 		},
 		Logging: LoggingConfig{
 			Level:  "info",
@@ -173,6 +260,36 @@ func applyEnv(cfg *Config) {
 	if v := strings.TrimSpace(os.Getenv("RELAY_TRANSPORT_DEFAULT_MODE")); v != "" {
 		cfg.Transport.DefaultMode = strings.ToLower(v)
 	}
+	if v := strings.TrimSpace(os.Getenv("RELAY_SEARCH_FULL_LIBRARY_SCAN")); v != "" {
+		cfg.Search.FullLibraryScan = strings.EqualFold(v, "true") || v == "1"
+	}
+	if v := strings.TrimSpace(os.Getenv("RELAY_USER_STATE_UPSTREAM_SYNC")); v != "" {
+		cfg.UserState.UpstreamStateSync = strings.EqualFold(v, "true") || v == "1"
+	}
+	if v := strings.TrimSpace(os.Getenv("RELAY_OIDC_ENABLED")); v != "" {
+		cfg.OIDC.Enabled = strings.EqualFold(v, "true") || v == "1"
+	}
+	if v := strings.TrimSpace(os.Getenv("RELAY_OIDC_PROVIDER_NAME")); v != "" {
+		cfg.OIDC.ProviderName = v
+	}
+	if v := strings.TrimSpace(os.Getenv("RELAY_OIDC_ISSUER")); v != "" {
+		cfg.OIDC.Issuer = v
+	}
+	if v := strings.TrimSpace(os.Getenv("RELAY_OIDC_CLIENT_ID")); v != "" {
+		cfg.OIDC.ClientID = v
+	}
+	if v := strings.TrimSpace(os.Getenv("RELAY_OIDC_CLIENT_SECRET")); v != "" {
+		cfg.OIDC.ClientSecret = v
+	}
+	if v := strings.TrimSpace(os.Getenv("RELAY_OIDC_TOKEN_AUTH_METHOD")); v != "" {
+		cfg.OIDC.TokenAuthMethod = strings.ToLower(v)
+	}
+	if v := strings.TrimSpace(os.Getenv("RELAY_OIDC_SCOPES")); v != "" {
+		cfg.OIDC.Scopes = v
+	}
+	if v := strings.TrimSpace(os.Getenv("RELAY_OIDC_REDIRECT_URI")); v != "" {
+		cfg.OIDC.RedirectURI = v
+	}
 }
 
 func (c *Config) Validate() error {
@@ -210,6 +327,79 @@ func (c *Config) Validate() error {
 	if c.Transport.CheckCacheTTL <= 0 {
 		c.Transport.CheckCacheTTL = 24 * time.Hour
 	}
+	searchMode := strings.ToLower(strings.TrimSpace(c.Search.Mode))
+	if searchMode == "" {
+		searchMode = "federated"
+	}
+	if searchMode != "federated" {
+		return fmt.Errorf("search.mode %q must be federated", c.Search.Mode)
+	}
+	c.Search.Mode = searchMode
+	if c.Search.MaxConcurrency <= 0 {
+		c.Search.MaxConcurrency = 8
+	}
+	if c.Search.MaxConcurrency > 32 {
+		c.Search.MaxConcurrency = 32
+	}
+	if c.Search.UpstreamTimeoutMS <= 0 {
+		c.Search.UpstreamTimeoutMS = 5000
+	}
+	if c.Search.UpstreamTimeoutMS < 500 {
+		c.Search.UpstreamTimeoutMS = 500
+	}
+	if c.Search.UpstreamTimeoutMS > 30000 {
+		c.Search.UpstreamTimeoutMS = 30000
+	}
+	if c.Search.GracePeriodMS < 0 {
+		c.Search.GracePeriodMS = 0
+	}
+	if c.Search.GracePeriodMS > 10000 {
+		c.Search.GracePeriodMS = 10000
+	}
+	if c.Search.TotalTimeoutMS <= 0 {
+		c.Search.TotalTimeoutMS = 6000
+	}
+	if c.Search.TotalTimeoutMS < c.Search.UpstreamTimeoutMS {
+		c.Search.TotalTimeoutMS = c.Search.UpstreamTimeoutMS
+	}
+	if c.Search.TotalTimeoutMS > 30000 {
+		c.Search.TotalTimeoutMS = 30000
+	}
+	if c.Search.CacheTTLSeconds < 0 {
+		c.Search.CacheTTLSeconds = 0
+	}
+	if c.Search.CacheTTLSeconds > 600 {
+		c.Search.CacheTTLSeconds = 600
+	}
+	if c.Search.MaxResultsPerUpstream <= 0 {
+		c.Search.MaxResultsPerUpstream = 50
+	}
+	if c.Search.MaxResultsPerUpstream < 10 {
+		c.Search.MaxResultsPerUpstream = 10
+	}
+	if c.Search.MaxResultsPerUpstream > 200 {
+		c.Search.MaxResultsPerUpstream = 200
+	}
+	schedMode := strings.ToLower(strings.TrimSpace(c.Scheduler.Mode))
+	if schedMode == "" || schedMode == "auto" {
+		schedMode = "balanced"
+	}
+	switch schedMode {
+	case "balanced", "quality_first", "speed_first", "primary_first":
+		c.Scheduler.Mode = schedMode
+	default:
+		return fmt.Errorf("scheduler.mode %q must be one of balanced, quality_first, speed_first, primary_first", c.Scheduler.Mode)
+	}
+	if c.Scheduler.Weights.Quality <= 0 && c.Scheduler.Weights.Compatibility <= 0 &&
+		c.Scheduler.Weights.Latency <= 0 && c.Scheduler.Weights.Stability <= 0 && c.Scheduler.Weights.Bandwidth <= 0 {
+		c.Scheduler.Weights = SchedulerWeights{
+			Quality:       30,
+			Compatibility: 25,
+			Latency:       15,
+			Stability:     20,
+			Bandwidth:     10,
+		}
+	}
 	if c.Server.ReadHeaderTimeout <= 0 {
 		c.Server.ReadHeaderTimeout = 15 * time.Second
 	}
@@ -240,7 +430,59 @@ func (c *Config) Validate() error {
 	if c.Cache.MaxEntries <= 0 {
 		c.Cache.MaxEntries = 4096
 	}
+	if c.UserState.MinResumeSeconds <= 0 {
+		c.UserState.MinResumeSeconds = 30
+	}
+	if c.UserState.MinResumeSeconds > 3600 {
+		c.UserState.MinResumeSeconds = 3600
+	}
+	if c.UserState.PlayedThresholdPercent <= 0 {
+		c.UserState.PlayedThresholdPercent = 90
+	}
+	if c.UserState.PlayedThresholdPercent > 100 {
+		c.UserState.PlayedThresholdPercent = 100
+	}
 	c.Server.PublicURL = strings.TrimRight(strings.TrimSpace(c.Server.PublicURL), "/")
+	c.OIDC.ProviderName = strings.TrimSpace(c.OIDC.ProviderName)
+	if c.OIDC.ProviderName == "" {
+		c.OIDC.ProviderName = "Identity"
+	}
+	c.OIDC.Issuer = strings.TrimRight(strings.TrimSpace(c.OIDC.Issuer), "/")
+	c.OIDC.ClientID = strings.TrimSpace(c.OIDC.ClientID)
+	c.OIDC.ClientSecret = strings.TrimSpace(c.OIDC.ClientSecret)
+	c.OIDC.RedirectURI = strings.TrimSpace(c.OIDC.RedirectURI)
+	c.OIDC.Scopes = strings.TrimSpace(c.OIDC.Scopes)
+	if c.OIDC.Scopes == "" {
+		c.OIDC.Scopes = "openid profile email"
+	}
+	oidcAuthMethod := strings.ToLower(strings.TrimSpace(c.OIDC.TokenAuthMethod))
+	if oidcAuthMethod == "" {
+		oidcAuthMethod = "client_secret_basic"
+	}
+	switch oidcAuthMethod {
+	case "client_secret_basic", "client_secret_post", "none":
+		c.OIDC.TokenAuthMethod = oidcAuthMethod
+	default:
+		return fmt.Errorf("oidc.token_auth_method %q must be one of client_secret_basic, client_secret_post, none", c.OIDC.TokenAuthMethod)
+	}
+	if c.OIDC.HTTPTimeout <= 0 {
+		c.OIDC.HTTPTimeout = 10 * time.Second
+	}
+	if c.OIDC.HTTPTimeout > time.Minute {
+		c.OIDC.HTTPTimeout = time.Minute
+	}
+	if c.OIDC.StateTTL <= 0 {
+		c.OIDC.StateTTL = 5 * time.Minute
+	}
+	if c.OIDC.StateTTL > 15*time.Minute {
+		c.OIDC.StateTTL = 15 * time.Minute
+	}
+	if c.OIDC.ExchangeTTL <= 0 {
+		c.OIDC.ExchangeTTL = time.Minute
+	}
+	if c.OIDC.ExchangeTTL > 5*time.Minute {
+		c.OIDC.ExchangeTTL = 5 * time.Minute
+	}
 	return nil
 }
 

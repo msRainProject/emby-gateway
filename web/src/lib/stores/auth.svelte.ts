@@ -29,7 +29,11 @@ class AuthStore {
       this.user = null;
       if (typeof window !== 'undefined') {
         const path = window.location.pathname;
-        if (path !== '/admin/login' && path !== '/admin/setup') {
+        if (
+          path !== '/admin/login' &&
+          path !== '/admin/setup' &&
+          path !== '/admin/oidc/callback'
+        ) {
           void goto('/admin/login', { replaceState: true });
         }
       }

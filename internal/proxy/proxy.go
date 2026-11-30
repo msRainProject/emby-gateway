@@ -75,6 +75,7 @@ type Streamer struct {
 	sessions     *session.Manager
 	collector    *metrics.Collector
 	transportMgr *transport.Manager
+	store        *storage.Store
 	logger       *slog.Logger
 }
 
@@ -97,6 +98,14 @@ func NewStreamer(upClient *upstream.Client, sessions *session.Manager, collector
 func (s *Streamer) SetTransportManager(tm *transport.Manager) {
 	if s != nil {
 		s.transportMgr = tm
+	}
+}
+
+// SetStore attaches an optional storage.Store so Proxy Pass records real media TTFB and
+// playback stream success/failure telemetry separately from Emby control-plane API latency.
+func (s *Streamer) SetStore(st *storage.Store) {
+	if s != nil {
+		s.store = st
 	}
 }
 
@@ -186,14 +195,14 @@ func (s *Streamer) ServeVideoStreamWithOptions(w http.ResponseWriter, r *http.Re
 
 	// Transport Manager: evaluate Smart Auto / Direct Redirect / Proxy Pass before streaming bytes.
 	if s.transportMgr != nil {
-		streamReqKey := buildRedirectRequestKey(container, boundURL, q)
+		streamReqKey := buildRedirectRequestKey(container, boundURL, q, r.Header)
 
 		// Reuse short-lived verified redirect binding on subsequent Range requests for the exact same
 		// PlaySessionId and stream parameters without re-probing upstream on every seek.
 		if !opts.ForceProxy && s.sessions != nil && sess.ID != "" {
 			if rb, ok := s.sessions.GetRedirectBinding(sess.ID); ok && rb.RequestKey == streamReqKey {
 				effMode, disabledReason := s.transportMgr.EffectivePolicy(cc.Upstream, sess.ClientName)
-				if disabledReason == "" && (effMode == transport.PolicyAuto || effMode == transport.PolicyRedirect) {
+				if disabledReason == "" && (effMode == transport.PolicyAuto || effMode == transport.PolicyRedirect || effMode == transport.PolicyDirect) {
 					if streamCtx.Err() != nil {
 						return
 					}
@@ -265,20 +274,27 @@ func (s *Streamer) ServeVideoStreamWithOptions(w http.ResponseWriter, r *http.Re
 					writeJSONError(w, http.StatusGone, "session_terminated", "playback session is no longer active")
 					return
 				}
-				if parsedTarget, parseErr := url.Parse(dec.RedirectURL); parseErr == nil {
-					if ttl := transport.InferRedirectBindingTTL(parsedTarget, redirectBindingTTL); ttl > 0 {
-						s.sessions.SetRedirectBinding(sess.ID, session.RedirectBinding{
-							URL:        dec.RedirectURL,
-							StatusCode: dec.RedirectStatusCode,
-							Mode:       dec.Mode,
-							Reason:     dec.Reason,
-							RequestKey: streamReqKey,
-							ExpiresAt:  time.Now().UTC().Add(ttl),
-						})
+				if r.Method == http.MethodGet {
+					if parsedTarget, parseErr := url.Parse(dec.RedirectURL); parseErr == nil {
+						if ttl := transport.InferRedirectBindingTTL(parsedTarget, redirectBindingTTL); ttl > 0 {
+							s.sessions.SetRedirectBinding(sess.ID, session.RedirectBinding{
+								URL:        dec.RedirectURL,
+								StatusCode: dec.RedirectStatusCode,
+								Mode:       dec.Mode,
+								Reason:     dec.Reason,
+								RequestKey: streamReqKey,
+								ExpiresAt:  time.Now().UTC().Add(ttl),
+							})
+						}
 					}
 				}
 			}
 			s.transportMgr.RecordUpstreamSuccess(touchCtx, sess.UpstreamID, dec.Mode, "")
+			if s.store != nil {
+				// Record redirect dispatch success only; leave ttfbMS=0 because Relay does not
+				// observe the client's direct-to-CDN media TTFB (never fabricate client latency).
+				s.store.RecordUpstreamMediaTelemetry(touchCtx, sess.UpstreamID, 0, true)
+			}
 			cancel()
 
 			s.logger.Info("video stream redirected directly to authorized target",
@@ -287,6 +303,7 @@ func (s *Streamer) ServeVideoStreamWithOptions(w http.ResponseWriter, r *http.Re
 				"transport_mode", dec.Mode,
 				"status_code", dec.RedirectStatusCode,
 				"hops", dec.RedirectHops,
+				"client_auth_headers", transport.ClientAuthHeaderSignature(r.Header),
 				"redacted_target", dec.RedactedURL,
 			)
 			w.Header().Set("Location", dec.RedirectURL)
@@ -314,6 +331,7 @@ func (s *Streamer) ServeVideoStreamWithOptions(w http.ResponseWriter, r *http.Re
 		}
 	}
 
+	streamOpenStart := time.Now()
 	needFallback := resp == nil
 	if resp == nil && boundURL != "" {
 		resp, _, err = s.upClient.OpenStreamURL(streamCtx, cc, r.Method, boundURL, r.Header)
@@ -354,10 +372,25 @@ func (s *Streamer) ServeVideoStreamWithOptions(w http.ResponseWriter, r *http.Re
 			)
 			return
 		}
+		if s.store != nil {
+			touchCtx, cancel := context.WithTimeout(context.Background(), sessionTouchTimeout)
+			s.store.RecordUpstreamMediaTelemetry(touchCtx, sess.UpstreamID, 0, false)
+			cancel()
+		}
 		s.writeUpstreamError(w, err, "video_stream", sess.UpstreamID)
 		return
 	}
 	defer resp.Body.Close()
+
+	if s.store != nil {
+		ttfbMS := int(time.Since(streamOpenStart).Milliseconds())
+		if ttfbMS < 1 {
+			ttfbMS = 1
+		}
+		touchCtx, cancel := context.WithTimeout(context.Background(), sessionTouchTimeout)
+		s.store.RecordUpstreamMediaTelemetry(touchCtx, sess.UpstreamID, ttfbMS, true)
+		cancel()
+	}
 
 	if recordProxySuccess && s.transportMgr != nil {
 		touchCtx, cancel := context.WithTimeout(context.Background(), sessionTouchTimeout)
@@ -740,13 +773,15 @@ func (s *Streamer) writeUpstreamError(w http.ResponseWriter, err error, operatio
 	writeJSONError(w, status, errCode, msg)
 }
 
-func buildRedirectRequestKey(container, boundURL string, q url.Values) string {
+func buildRedirectRequestKey(container, boundURL string, q url.Values, clientHeaders http.Header) string {
 	return strings.Join([]string{
 		strings.ToLower(strings.TrimSpace(container)),
 		strings.TrimSpace(boundURL),
 		q.Get("AudioStreamIndex"),
 		q.Get("SubtitleStreamIndex"),
 		q.Get("StartTimeTicks"),
+		transport.ClientAuthHeaderSignature(clientHeaders),
+		transport.NormalizeClientUAFamily(clientHeaders.Get("User-Agent")),
 	}, "|")
 }
 

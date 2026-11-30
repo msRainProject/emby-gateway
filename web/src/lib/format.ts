@@ -266,3 +266,40 @@ export function tryPrettyJSON(raw: string | undefined | null): string {
     return raw;
   }
 }
+
+export type DirectRedirectKind =
+  | 'supported'
+  | 'conditional'
+  | 'failed'
+  | 'unknown'
+  | 'blocked'
+  | 'origin';
+
+export function directRedirectKind(up: {
+  direct_redirect_status?: string | null;
+  direct_cdn_detected?: boolean;
+}): DirectRedirectKind {
+  switch ((up.direct_redirect_status || 'unknown').toLowerCase()) {
+    case 'supported':
+      return 'supported';
+    case 'conditional':
+      return 'conditional';
+    case 'failed':
+      return 'failed';
+    case 'unsupported':
+      return up.direct_cdn_detected ? 'blocked' : 'origin';
+    default:
+      return 'unknown';
+  }
+}
+
+export function directRedirectBadgeStatus(kind: DirectRedirectKind): string {
+  switch (kind) {
+    case 'blocked':
+      return 'redirect_blocked';
+    case 'origin':
+      return 'origin_direct';
+    default:
+      return kind;
+  }
+}

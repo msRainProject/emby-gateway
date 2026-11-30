@@ -4,19 +4,26 @@
   import {
     Activity,
     ArrowLeft,
+    History,
+    KeyRound,
+    Link2,
+    Loader2,
+    Lock,
     LogOut,
     RefreshCw,
     Server,
     Smartphone,
     StopCircle,
-    Tv
+    Tv,
+    Unlink
   } from 'lucide-svelte';
   import CopyButton from '$lib/components/CopyButton.svelte';
   import LanguageSwitcher from '$lib/components/LanguageSwitcher.svelte';
   import StatePanel from '$lib/components/StatePanel.svelte';
   import StatusBadge from '$lib/components/StatusBadge.svelte';
   import ThemeSwitcher from '$lib/components/ThemeSwitcher.svelte';
-  import { api } from '$lib/api';
+  import WatchHistoryPanel from '$lib/components/WatchHistoryPanel.svelte';
+  import { api, ApiError, setStoredAuth } from '$lib/api';
   import {
     formatAuthMode,
     formatBytes,
@@ -28,15 +35,45 @@
     playbackProgressPct
   } from '$lib/format';
   import { i18n } from '$lib/i18n/index.svelte';
+  import {
+    consumeBindVerifier,
+    createClientPKCE,
+    oidcErrorMessage,
+    saveBindVerifier
+  } from '$lib/oidc';
   import { auth } from '$lib/stores/auth.svelte';
   import { toast } from '$lib/stores/toast.svelte';
-  import type { AccountAuthorizedUpstream, AccountSummaryResponse, SessionView } from '$lib/types';
+  import type {
+    AccountAuthorizedUpstream,
+    AccountSummaryResponse,
+    SessionView,
+    UserOIDCIdentity
+  } from '$lib/types';
 
   let loading = $state(true);
   let refreshing = $state(false);
   let errorMsg = $state<string | null>(null);
   let summary = $state<AccountSummaryResponse | null>(null);
   let terminatingId = $state<string | null>(null);
+
+  // OIDC Identity binding state
+  let oidcEnabled = $state(false);
+  let oidcProviderName = $state('Identity');
+  let oidcIdentity = $state<UserOIDCIdentity | null>(null);
+  let oidcBindOpen = $state(false);
+  let oidcBindPassword = $state('');
+  let oidcBindStarting = $state(false);
+  let oidcCompleting = $state(false);
+  let oidcBindError = $state<string | null>(null);
+  let oidcConfirmUnbind = $state(false);
+  let oidcUnbinding = $state(false);
+
+  // Self-service Emby / local password rotation state
+  let pwCurrent = $state('');
+  let pwNew = $state('');
+  let pwConfirm = $state('');
+  let pwSubmitting = $state(false);
+  let pwError = $state<string | null>(null);
 
   $effect(() => {
     if (!auth.initialized || auth.bootError) return;
@@ -55,7 +92,11 @@
     }
     errorMsg = null;
     try {
-      summary = await api.getAccountSummary();
+      const loaded = await api.getAccountSummary();
+      summary = loaded;
+      oidcEnabled = Boolean(loaded.oidc_enabled);
+      oidcProviderName = loaded.oidc_provider_name || 'Identity';
+      oidcIdentity = loaded.oidc_identity ?? null;
     } catch (err) {
       errorMsg = err instanceof Error ? err.message : i18n.t('account.errorFallback');
     } finally {
@@ -64,14 +105,136 @@
     }
   }
 
+  async function processOIDCBindCallback() {
+    if (typeof window === 'undefined') return;
+
+    const url = new URL(window.location.href);
+    const oidcErr = url.searchParams.get('oidc_error');
+    const rawHash = window.location.hash.replace(/^#/, '');
+    const hashParams = new URLSearchParams(rawHash);
+    const bindCode = (hashParams.get('oidc_bind_code') ?? '').trim();
+
+    if (oidcErr || bindCode) {
+      url.searchParams.delete('oidc_error');
+      const cleaned = url.pathname + (url.searchParams.toString() ? `?${url.searchParams.toString()}` : '');
+      window.history.replaceState({}, '', cleaned);
+    }
+
+    if (oidcErr) {
+      oidcBindError = oidcErrorMessage(oidcErr);
+      toast.error(oidcBindError);
+      return;
+    }
+
+    if (!bindCode) return;
+
+    oidcCompleting = true;
+    oidcBindError = null;
+    const verifier = consumeBindVerifier();
+    try {
+      const bound = await api.completeAccountOIDCBind(bindCode, verifier);
+      oidcIdentity = bound;
+      oidcBindOpen = false;
+      oidcBindPassword = '';
+      toast.success(i18n.t('account.oidcToastBound', { provider: oidcProviderName || 'Identity' }));
+    } catch (err) {
+      if (err instanceof ApiError) {
+        oidcBindError = oidcErrorMessage(err.code, err.message);
+      } else {
+        oidcBindError = err instanceof Error ? err.message : i18n.t('account.oidcErrBind');
+      }
+      toast.error(oidcBindError);
+    } finally {
+      oidcCompleting = false;
+    }
+  }
+
   onMount(() => {
     void (async () => {
       await auth.bootstrap();
       if (auth.isAuthenticated) {
         await loadSummary(false);
+        await processOIDCBindCallback();
       }
     })();
   });
+
+  async function handleStartOIDCBind(e: SubmitEvent) {
+    e.preventDefault();
+    if (oidcBindStarting) return;
+    oidcBindError = null;
+    if (!oidcBindPassword) {
+      oidcBindError = i18n.t('oidc.err.invalidPassword');
+      return;
+    }
+    oidcBindStarting = true;
+    try {
+      const { verifier, challenge } = await createClientPKCE();
+      const res = await api.startAccountOIDCBind({
+        current_password: oidcBindPassword,
+        client_challenge: challenge,
+        return_to: '/account'
+      });
+      saveBindVerifier(verifier);
+      window.location.assign(res.authorize_url);
+    } catch (err) {
+      oidcBindStarting = false;
+      if (err instanceof ApiError) {
+        oidcBindError = oidcErrorMessage(err.code, err.message);
+      } else {
+        oidcBindError = err instanceof Error ? err.message : i18n.t('account.oidcErrBind');
+      }
+    }
+  }
+
+  async function handleUnbindOIDC() {
+    if (!oidcIdentity || oidcUnbinding) return;
+    oidcUnbinding = true;
+    oidcBindError = null;
+    try {
+      await api.deleteAccountOIDC(oidcIdentity.id);
+      oidcIdentity = null;
+      oidcConfirmUnbind = false;
+      toast.success(i18n.t('account.oidcToastUnbound', { provider: oidcProviderName || 'Identity' }));
+    } catch (err) {
+      oidcBindError = err instanceof Error ? err.message : i18n.t('account.oidcErrUnbind');
+      toast.error(oidcBindError);
+    } finally {
+      oidcUnbinding = false;
+    }
+  }
+
+  async function handleChangePassword(e: SubmitEvent) {
+    e.preventDefault();
+    pwError = null;
+    const minLen = summary?.user.role === 'admin' ? 10 : 8;
+    if (pwNew.length < minLen) {
+      pwError = i18n.t('account.passwordErrTooShort', { min: minLen });
+      return;
+    }
+    if (pwNew !== pwConfirm) {
+      pwError = i18n.t('account.passwordErrMismatch');
+      return;
+    }
+    pwSubmitting = true;
+    try {
+      const res = await api.changeAccountPassword(pwCurrent, pwNew);
+      setStoredAuth(res.token, res.csrf_token);
+      pwCurrent = '';
+      pwNew = '';
+      pwConfirm = '';
+      toast.success(i18n.t('account.passwordToastUpdated', { revoked: res.revoked_tokens }));
+    } catch (err) {
+      pwError = err instanceof Error ? err.message : i18n.t('account.passwordErrUpdate');
+    } finally {
+      pwSubmitting = false;
+    }
+  }
+
+  function shortSubject(sub: string): string {
+    if (sub.length <= 16) return sub;
+    return `${sub.slice(0, 8)}…${sub.slice(-6)}`;
+  }
 
   async function handleTerminate(sess: SessionView) {
     terminatingId = sess.id;
@@ -234,6 +397,288 @@
         <p class="mt-2.5 text-xs leading-relaxed text-zinc-500 dark:text-zinc-400">
           {i18n.t('account.endpointHelpPrefix')} <strong>Infuse</strong>, <strong>SenPlayer</strong>, <strong>VidHub</strong>, <strong>Fileball</strong>{i18n.t('account.endpointHelpMid')}<code class="font-mono text-zinc-700 dark:text-zinc-300">{summary.user.username}</code>{i18n.t('account.endpointHelpSuffix')}
         </p>
+      </section>
+
+      <!-- Account Security Grid: Identity SSO Linking + Emby Local Password -->
+      <div class="grid grid-cols-1 gap-5 {oidcEnabled || oidcIdentity ? 'lg:grid-cols-2' : ''}">
+        {#if oidcEnabled || oidcIdentity}
+          <section class="surface-card flex flex-col justify-between p-5">
+            <div class="space-y-4">
+              <div class="flex items-start justify-between gap-3">
+                <div>
+                  <div class="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-zinc-500 dark:text-zinc-400">
+                    <KeyRound class="h-3.5 w-3.5" />
+                    <span>{i18n.t('account.oidcTitle')}</span>
+                  </div>
+                  <p class="mt-1.5 text-xs leading-relaxed text-zinc-500 dark:text-zinc-400">
+                    {i18n.t('account.oidcSubtitle', { provider: oidcProviderName || 'Identity' })}
+                  </p>
+                </div>
+                <StatusBadge
+                  status={oidcIdentity ? 'enabled' : 'pending'}
+                  label={oidcIdentity
+                    ? i18n.t('account.oidcLinkedBadge')
+                    : i18n.t('account.oidcUnlinkedBadge')}
+                />
+              </div>
+
+              {#if oidcCompleting}
+                <div class="flex items-center gap-2 rounded-xl border border-zinc-200/80 bg-zinc-50 px-3.5 py-3 text-xs text-zinc-700 dark:border-zinc-800 dark:bg-zinc-900/50 dark:text-zinc-300">
+                  <Loader2 class="h-4 w-4 animate-spin" />
+                  <span>{i18n.t('account.oidcCompletingBind', { provider: oidcProviderName || 'Identity' })}</span>
+                </div>
+              {/if}
+
+              {#if oidcBindError}
+                <div
+                  role="alert"
+                  class="rounded-xl border border-rose-500/25 bg-rose-500/8 px-3.5 py-2.5 text-xs break-words text-rose-700 dark:text-rose-300"
+                >
+                  {oidcBindError}
+                </div>
+              {/if}
+
+              {#if !oidcEnabled && oidcIdentity}
+                <div class="rounded-xl border border-amber-500/25 bg-amber-500/8 px-3.5 py-2.5 text-xs text-amber-800 dark:text-amber-300">
+                  {i18n.t('account.oidcDisabledNotice')}
+                </div>
+              {/if}
+
+              {#if oidcIdentity}
+                <dl class="grid grid-cols-1 gap-2.5 rounded-xl border border-zinc-200/80 bg-zinc-50/70 p-3.5 text-xs sm:grid-cols-2 dark:border-zinc-800 dark:bg-zinc-900/50">
+                  <div>
+                    <dt class="text-[11px] text-zinc-500 dark:text-zinc-400">{i18n.t('account.oidcFieldProvider')}</dt>
+                    <dd class="mt-0.5 truncate font-medium text-zinc-900 dark:text-zinc-100">
+                      {oidcProviderName || 'Identity'}
+                      <span class="block truncate font-mono text-[10px] font-normal text-zinc-500 dark:text-zinc-400">
+                        {oidcIdentity.issuer}
+                      </span>
+                    </dd>
+                  </div>
+                  <div>
+                    <dt class="text-[11px] text-zinc-500 dark:text-zinc-400">{i18n.t('account.oidcFieldAccount')}</dt>
+                    <dd class="mt-0.5 truncate font-medium text-zinc-900 dark:text-zinc-100">
+                      {oidcIdentity.display_name || oidcIdentity.preferred_username || oidcIdentity.display_email || shortSubject(oidcIdentity.subject)}
+                      {#if oidcIdentity.display_email}
+                        <span class="block truncate font-mono text-[10px] font-normal text-zinc-500 dark:text-zinc-400">
+                          {oidcIdentity.display_email}
+                        </span>
+                      {/if}
+                    </dd>
+                  </div>
+                  <div>
+                    <dt class="text-[11px] text-zinc-500 dark:text-zinc-400">{i18n.t('account.oidcFieldSubject')}</dt>
+                    <dd class="mt-0.5 font-mono text-[11px] text-zinc-700 dark:text-zinc-300" title={oidcIdentity.subject}>
+                      {shortSubject(oidcIdentity.subject)}
+                    </dd>
+                  </div>
+                  <div>
+                    <dt class="text-[11px] text-zinc-500 dark:text-zinc-400">{i18n.t('account.oidcFieldLastUsed')}</dt>
+                    <dd class="tnum mt-0.5 text-zinc-700 dark:text-zinc-300" title={oidcIdentity.last_used_at ? formatDateTime(oidcIdentity.last_used_at) : ''}>
+                      {oidcIdentity.last_used_at ? formatRelativeTime(oidcIdentity.last_used_at) : i18n.t('time.never')}
+                    </dd>
+                  </div>
+                </dl>
+
+                <div class="flex flex-wrap items-center justify-between gap-2 pt-1">
+                  <span class="tnum text-[11px] text-zinc-400 dark:text-zinc-500" title={formatDateTime(oidcIdentity.created_at)}>
+                    {i18n.t('account.oidcFieldLinkedAt')}: {formatRelativeTime(oidcIdentity.created_at)}
+                  </span>
+                  {#if oidcConfirmUnbind}
+                    <div class="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        class="btn-secondary px-2.5 py-1.5 text-xs"
+                        disabled={oidcUnbinding}
+                        onclick={() => (oidcConfirmUnbind = false)}
+                      >
+                        {i18n.t('common.cancel')}
+                      </button>
+                      <button
+                        type="button"
+                        class="btn-danger px-2.5 py-1.5 text-xs"
+                        disabled={oidcUnbinding}
+                        onclick={handleUnbindOIDC}
+                      >
+                        <Unlink class="h-3.5 w-3.5" />
+                        <span>{oidcUnbinding ? i18n.t('account.oidcUnbinding') : i18n.t('account.oidcUnbindConfirm')}</span>
+                      </button>
+                    </div>
+                  {:else}
+                    <button
+                      type="button"
+                      class="btn-danger px-2.5 py-1.5 text-xs"
+                      onclick={() => (oidcConfirmUnbind = true)}
+                    >
+                      <Unlink class="h-3.5 w-3.5" />
+                      <span>{i18n.t('account.oidcUnbindBtn')}</span>
+                    </button>
+                  {/if}
+                </div>
+              {:else if oidcBindOpen}
+                <form onsubmit={handleStartOIDCBind} class="space-y-3 rounded-xl border border-zinc-200/80 bg-zinc-50/70 p-3.5 dark:border-zinc-800 dark:bg-zinc-900/50">
+                  <div>
+                    <p class="text-xs font-medium text-zinc-900 dark:text-zinc-100">
+                      {i18n.t('account.oidcBindConfirmTitle', { provider: oidcProviderName || 'Identity' })}
+                    </p>
+                    <p class="mt-0.5 text-[11px] text-zinc-500 dark:text-zinc-400">
+                      {i18n.t('account.oidcBindConfirmDesc', { provider: oidcProviderName || 'Identity' })}
+                    </p>
+                  </div>
+                  <input
+                    type="password"
+                    class="input-field text-xs"
+                    bind:value={oidcBindPassword}
+                    autocomplete="current-password"
+                    placeholder={i18n.t('account.oidcCurrentPasswordPlaceholder')}
+                    required
+                  />
+                  <div class="flex items-center justify-end gap-2">
+                    <button
+                      type="button"
+                      class="btn-secondary px-3 py-1.5 text-xs"
+                      disabled={oidcBindStarting}
+                      onclick={() => {
+                        oidcBindOpen = false;
+                        oidcBindPassword = '';
+                        oidcBindError = null;
+                      }}
+                    >
+                      {i18n.t('common.cancel')}
+                    </button>
+                    <button
+                      type="submit"
+                      class="btn-primary px-3 py-1.5 text-xs"
+                      disabled={oidcBindStarting || !oidcBindPassword}
+                    >
+                      {#if oidcBindStarting}
+                        <Loader2 class="h-3.5 w-3.5 animate-spin" />
+                        <span>{i18n.t('account.oidcBinding')}</span>
+                      {:else}
+                        <Link2 class="h-3.5 w-3.5" />
+                        <span>{i18n.t('account.oidcContinueBind', { provider: oidcProviderName || 'Identity' })}</span>
+                      {/if}
+                    </button>
+                  </div>
+                </form>
+              {:else if oidcEnabled}
+                <div class="pt-1">
+                  <button
+                    type="button"
+                    class="btn-primary"
+                    onclick={() => {
+                      oidcBindError = null;
+                      oidcBindPassword = '';
+                      oidcBindOpen = true;
+                    }}
+                  >
+                    <Link2 class="h-3.5 w-3.5" />
+                    <span>{i18n.t('account.oidcBindBtn', { provider: oidcProviderName || 'Identity' })}</span>
+                  </button>
+                </div>
+              {/if}
+            </div>
+          </section>
+        {/if}
+
+        <!-- Emby Client & Local Password Self-Service Rotation -->
+        <section class="surface-card p-5">
+          <div class="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-zinc-500 dark:text-zinc-400">
+            <Lock class="h-3.5 w-3.5" />
+            <span>{i18n.t('account.passwordTitle')}</span>
+          </div>
+          <p class="mt-1.5 text-xs leading-relaxed text-zinc-500 dark:text-zinc-400">
+            {i18n.t('account.passwordSubtitle')}
+          </p>
+
+          {#if pwError}
+            <div
+              role="alert"
+              class="mt-3 rounded-xl border border-rose-500/25 bg-rose-500/8 px-3.5 py-2.5 text-xs break-words text-rose-700 dark:text-rose-300"
+            >
+              {pwError}
+            </div>
+          {/if}
+
+          <form onsubmit={handleChangePassword} class="mt-3.5 space-y-3">
+            <div>
+              <label class="mb-1 block text-[11px] font-medium text-zinc-700 dark:text-zinc-300" for="acct-pw-cur">
+                {i18n.t('account.passwordCurrent')}
+              </label>
+              <input
+                id="acct-pw-cur"
+                type="password"
+                class="input-field text-xs"
+                bind:value={pwCurrent}
+                autocomplete="current-password"
+                required
+              />
+            </div>
+
+            <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <div>
+                <label class="mb-1 block text-[11px] font-medium text-zinc-700 dark:text-zinc-300" for="acct-pw-new">
+                  {i18n.t('account.passwordNew')}
+                </label>
+                <input
+                  id="acct-pw-new"
+                  type="password"
+                  class="input-field text-xs"
+                  bind:value={pwNew}
+                  autocomplete="new-password"
+                  placeholder={i18n.t('account.passwordMinHint', {
+                    min: summary.user.role === 'admin' ? 10 : 8
+                  })}
+                  required
+                />
+              </div>
+              <div>
+                <label class="mb-1 block text-[11px] font-medium text-zinc-700 dark:text-zinc-300" for="acct-pw-confirm">
+                  {i18n.t('account.passwordConfirm')}
+                </label>
+                <input
+                  id="acct-pw-confirm"
+                  type="password"
+                  class="input-field text-xs"
+                  bind:value={pwConfirm}
+                  autocomplete="new-password"
+                  required
+                />
+              </div>
+            </div>
+
+            <div class="flex justify-end pt-1">
+              <button
+                type="submit"
+                class="btn-secondary"
+                disabled={pwSubmitting || !pwCurrent || !pwNew || !pwConfirm}
+              >
+                {#if pwSubmitting}
+                  <Loader2 class="h-3.5 w-3.5 animate-spin" />
+                  <span>{i18n.t('account.passwordSubmitting')}</span>
+                {:else}
+                  <Lock class="h-3.5 w-3.5" />
+                  <span>{i18n.t('account.passwordSubmit')}</span>
+                {/if}
+              </button>
+            </div>
+          </form>
+        </section>
+      </div>
+
+      <!-- My Watch History & Favorites -->
+      <section class="surface-card overflow-hidden">
+        <div class="flex items-center justify-between border-b border-zinc-200/70 px-4 py-3 dark:border-zinc-800">
+          <div class="flex items-center gap-2">
+            <History class="h-4 w-4 text-zinc-500" />
+            <h2 class="text-xs font-semibold text-zinc-900 dark:text-zinc-100">
+              {i18n.t('watch.sectionTitle')}
+            </h2>
+          </div>
+        </div>
+        <div class="p-4">
+          <WatchHistoryPanel mode="account" />
+        </div>
       </section>
 
       <!-- Authorized Upstreams -->

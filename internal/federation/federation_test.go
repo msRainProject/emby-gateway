@@ -12,7 +12,6 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -22,6 +21,7 @@ import (
 	"relay/internal/account"
 	"relay/internal/cache"
 	"relay/internal/clientip"
+	"relay/internal/config"
 	"relay/internal/device"
 	"relay/internal/metadata"
 	"relay/internal/proxy"
@@ -29,6 +29,7 @@ import (
 	"relay/internal/scheduler"
 	"relay/internal/session"
 	"relay/internal/storage"
+	"relay/internal/transport"
 	"relay/internal/upstream"
 	"relay/migrations"
 )
@@ -392,8 +393,6 @@ func TestLazyLoginEmptyPassword(t *testing.T) {
 	}
 }
 
-
-
 func TestTokenExpiredSingleRetryAndDeviceAuthErrors(t *testing.T) {
 	env := newTestEnv(t)
 	ctx := context.Background()
@@ -512,7 +511,10 @@ func TestTokenExpiredSingleRetryAndDeviceAuthErrors(t *testing.T) {
 
 	// 4. Auth failed during lazy login updates account status to auth_failed.
 	bob, devBob := env.createUserAndDevice(t, "bob", "dev-bob")
-	_, accBob := env.createAuthorizedUpstream(t, bob, "EmbyAuthFail", ts.URL, 10, "bob", "bad-pw", "", "")
+	upBob, accBob := env.createAuthorizedUpstream(t, bob, "EmbyAuthFail", ts.URL, 10, "bob", "bad-pw", "", "")
+	if err := env.store.SetPrimaryCatalog(ctx, upBob.ID); err != nil {
+		t.Fatalf("set primary catalog for bob test: %v", err)
+	}
 	mu.Lock()
 	mode = "auth_failed_login"
 	mu.Unlock()
@@ -528,6 +530,9 @@ func TestTokenExpiredSingleRetryAndDeviceAuthErrors(t *testing.T) {
 	// 5. Device unauthorized during lazy login marks device unauthorized & updates upstream_health.
 	carol, devCarol := env.createUserAndDevice(t, "carol", "dev-carol")
 	upCarol, _ := env.createAuthorizedUpstream(t, carol, "EmbyDevUnauthLogin", ts.URL, 10, "carol", "pw-ok", "", "")
+	if err := env.store.SetPrimaryCatalog(ctx, upCarol.ID); err != nil {
+		t.Fatalf("set primary catalog for carol test: %v", err)
+	}
 	mu.Lock()
 	mode = "device_unauth_login"
 	mu.Unlock()
@@ -706,15 +711,12 @@ func TestVirtualIDRewritingQueryTranslationAndUserDataOverlay(t *testing.T) {
 		t.Fatalf("expected Ids translated to up-movie-1,up-series-1, got %q", qIDs.Get("Ids"))
 	}
 
-	// 4. SetFavorite & SetPlayed + overlay onto GetItem.
+	// 4. SetFavorite & SetPlayed + overlay onto GetItem (strictly local SQLite authority).
 	if _, err := env.svc.SetFavorite(ctx, alice.ID, dev, ipInfo, movieVID, true); err != nil {
 		t.Fatalf("SetFavorite: %v", err)
 	}
 	if _, err := env.svc.SetPlayed(ctx, alice.ID, dev, ipInfo, movieVID, true); err != nil {
 		t.Fatalf("SetPlayed: %v", err)
-	}
-	if err := env.store.UpsertPlaybackHistory(ctx, alice.ID, movieVID, 987654, true, false); err != nil {
-		t.Fatalf("UpsertPlaybackHistory: %v", err)
 	}
 
 	itemDTO, err := env.svc.GetItem(ctx, alice.ID, dev, ipInfo, movieVID, nil)
@@ -725,8 +727,21 @@ func TestVirtualIDRewritingQueryTranslationAndUserDataOverlay(t *testing.T) {
 		t.Fatalf("expected virtual ID %s, got %v", movieVID, itemDTO["Id"])
 	}
 	ud := itemDTO["UserData"].(map[string]any)
-	if ud["IsFavorite"] != true || ud["Played"] != true || ud["PlaybackPositionTicks"] != int64(987654) {
-		t.Fatalf("expected local UserData overlay, got %+v", ud)
+	if ud["IsFavorite"] != true || ud["Played"] != true || ud["PlaybackPositionTicks"] != int64(0) {
+		t.Fatalf("expected local UserData overlay (Played clears position), got %+v", ud)
+	}
+
+	// Mark resumable progress locally (unplayed, >= 30s) and verify GetItem reflects it.
+	if err := env.store.UpsertPlaybackHistory(ctx, alice.ID, movieVID, 600_000_000, false, false); err != nil {
+		t.Fatalf("UpsertPlaybackHistory resumable: %v", err)
+	}
+	itemResumable, err := env.svc.GetItem(ctx, alice.ID, dev, ipInfo, movieVID, nil)
+	if err != nil {
+		t.Fatalf("GetItem resumable: %v", err)
+	}
+	udRes := itemResumable["UserData"].(map[string]any)
+	if udRes["IsFavorite"] != true || udRes["Played"] != false || udRes["PlaybackPositionTicks"] != int64(600_000_000) {
+		t.Fatalf("expected resumable local UserData overlay, got %+v", udRes)
 	}
 
 	// 5. GetLatest translates ParentId.
@@ -765,6 +780,7 @@ func TestVirtualIDRewritingQueryTranslationAndUserDataOverlay(t *testing.T) {
 	if ep["SeriesId"] != seriesVID || ep["SeasonId"] != seasonVID {
 		t.Fatalf("expected rewritten episode hierarchy, got %+v", ep)
 	}
+	ep1VID := ep["Id"].(string)
 
 	// 7. GetSearchHints rewrites ItemId and Id to virtual ID.
 	hintsRes, err := env.svc.GetSearchHints(ctx, alice.ID, dev, ipInfo, url.Values{"SearchTerm": {"Inception"}})
@@ -776,28 +792,36 @@ func TestVirtualIDRewritingQueryTranslationAndUserDataOverlay(t *testing.T) {
 		t.Fatalf("expected search hint rewritten to %s, got %+v", movieVID, hint)
 	}
 
-	// 8. GetResume & GetNextUp rewrite virtual IDs and overlay local user state.
+	// 8. Local GetResume & GetNextUp compute from Relay SQLite (never inheriting upstream Resume/NextUp).
 	resumeRes, err := env.svc.GetResume(ctx, alice.ID, dev, ipInfo, url.Values{"ParentId": {libVID}})
 	if err != nil {
 		t.Fatalf("GetResume: %v", err)
 	}
-	resumeItem := resumeRes["Items"].([]any)[0].(map[string]any)
-	if resumeItem["Id"] != movieVID {
-		t.Fatalf("expected resume item ID %s, got %v", movieVID, resumeItem["Id"])
+	resumeItems := resumeRes["Items"].([]any)
+	if len(resumeItems) != 1 || resumeItems[0].(map[string]any)["Id"] != movieVID {
+		t.Fatalf("expected local resume item ID %s, got %+v", movieVID, resumeItems)
+	}
+	// Record in-progress watch on ep1 and verify SeriesId-scoped NextUp returns ep1 with local state.
+	if err := env.store.UpsertPlaybackHistory(ctx, alice.ID, ep1VID, 400_000_000, false, false); err != nil {
+		t.Fatalf("UpsertPlaybackHistory ep1: %v", err)
 	}
 	nextUpRes, err := env.svc.GetNextUp(ctx, alice.ID, dev, ipInfo, url.Values{"SeriesId": {seriesVID}})
 	if err != nil {
 		t.Fatalf("GetNextUp: %v", err)
 	}
 	mu.Lock()
-	qNextUp := seenQueries["GET /emby/Shows/NextUp"]
+	_, upstreamNextUpCalled := seenQueries["GET /emby/Shows/NextUp"]
 	mu.Unlock()
-	if qNextUp.Get("SeriesId") != "up-series-1" {
-		t.Fatalf("expected NextUp SeriesId translated to up-series-1, got %q", qNextUp.Get("SeriesId"))
+	if upstreamNextUpCalled {
+		t.Fatalf("expected upstream /Shows/NextUp NOT to be called under Local User State")
 	}
-	nextUpItem := nextUpRes["Items"].([]any)[0].(map[string]any)
-	if nextUpItem["SeriesId"] != seriesVID || nextUpItem["SeasonId"] != seasonVID {
-		t.Fatalf("expected rewritten NextUp hierarchy, got %+v", nextUpItem)
+	nextUpItems := nextUpRes["Items"].([]any)
+	if len(nextUpItems) != 1 {
+		t.Fatalf("expected 1 local NextUp item for watched series, got %+v", nextUpItems)
+	}
+	nextUpItem := nextUpItems[0].(map[string]any)
+	if nextUpItem["Id"] != ep1VID || nextUpItem["SeriesId"] != seriesVID || nextUpItem["SeasonId"] != seasonVID {
+		t.Fatalf("expected rewritten local NextUp hierarchy, got %+v", nextUpItem)
 	}
 }
 
@@ -814,7 +838,7 @@ func TestResolvePlaybackBoundSessionQuotaAndEvents(t *testing.T) {
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch {
-		case r.Method == http.MethodPost && r.URL.Path == "/emby/Items/up-movie-42/PlaybackInfo":
+		case r.Method == http.MethodPost && strings.Contains(r.URL.Path, "/PlaybackInfo"):
 			var body map[string]any
 			_ = json.NewDecoder(r.Body).Decode(&body)
 			mu.Lock()
@@ -885,7 +909,6 @@ func TestResolvePlaybackBoundSessionQuotaAndEvents(t *testing.T) {
 		t.Fatalf("update account quota: %v", err)
 	}
 
-	// Create virtual item mapping.
 	vid, err := env.store.ResolveOrCreateVirtualItem(ctx, up.ID, "up-movie-42", "", &storage.VirtualItem{
 		ItemType:     "Movie",
 		Title:        "Dune",
@@ -893,6 +916,14 @@ func TestResolvePlaybackBoundSessionQuotaAndEvents(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatalf("create virtual item: %v", err)
+	}
+	vid2, err := env.store.ResolveOrCreateVirtualItem(ctx, up.ID, "up-movie-99", "", &storage.VirtualItem{
+		ItemType:     "Movie",
+		Title:        "Dune Other",
+		RuntimeTicks: 1000,
+	})
+	if err != nil {
+		t.Fatalf("create virtual item 2: %v", err)
 	}
 
 	ipInfo := clientip.Info{
@@ -969,8 +1000,17 @@ func TestResolvePlaybackBoundSessionQuotaAndEvents(t *testing.T) {
 		t.Fatalf("expected subtitle Path stripped")
 	}
 
-	// Verify second concurrent ResolvePlayback is excluded by scheduler due to account quota=1.
-	res2, err := env.svc.ResolvePlayback(ctx, alice.ID, dev, ipInfo, vid, nil, nil, "/emby")
+	// Same item re-POST reuses the live session instead of 429 or minting a new PlaySessionId.
+	resSame, err := env.svc.ResolvePlayback(ctx, alice.ID, dev, ipInfo, vid, nil, nil, "/emby")
+	if err != nil {
+		t.Fatalf("same-item ResolvePlayback should reuse session, got %v", err)
+	}
+	if resSame == nil || resSame.Session == nil || resSame.Session.ID != sess.ID {
+		t.Fatalf("expected reused session %q, got %+v", sess.ID, resSame)
+	}
+
+	// A different item still hits account quota=1.
+	res2, err := env.svc.ResolvePlayback(ctx, alice.ID, dev, ipInfo, vid2, nil, nil, "/emby")
 	if !errors.Is(err, scheduler.ErrNoEligibleSource) {
 		t.Fatalf("expected scheduler.ErrNoEligibleSource, got %v", err)
 	}
@@ -987,7 +1027,8 @@ func TestResolvePlaybackBoundSessionQuotaAndEvents(t *testing.T) {
 		t.Fatalf("expected resolved device auth for %s, got %+v", dev.ID, sessCC.DeviceAuth)
 	}
 
-	// Verify ForwardPlaybackEvent rewrites ItemId, MediaSourceId, PlaySessionId to upstream IDs.
+	// Verify ForwardPlaybackEvent keeps /Progress strictly local (no upstream sync when upstream_state_sync=false),
+	// and sends protocol-only /Stopped release with translated upstream IDs and PositionTicks=0.
 	err = env.svc.ForwardPlaybackEvent(ctx, sess, dev, ipInfo, "/Progress", map[string]any{
 		"ItemId":        vid,
 		"MediaSourceId": sess.VirtualMediaSourceID,
@@ -996,16 +1037,34 @@ func TestResolvePlaybackBoundSessionQuotaAndEvents(t *testing.T) {
 		"IsPaused":      false,
 	})
 	if err != nil {
-		t.Fatalf("ForwardPlaybackEvent failed: %v", err)
+		t.Fatalf("ForwardPlaybackEvent(/Progress) failed: %v", err)
 	}
 	mu.Lock()
-	if len(reportedPaths) != 1 || reportedPaths[0] != "/emby/Sessions/Playing/Progress" {
+	if len(reportedPaths) != 0 {
+		t.Fatalf("expected /Progress NOT forwarded to upstream by default, got %v", reportedPaths)
+	}
+	mu.Unlock()
+
+	err = env.svc.ForwardPlaybackEvent(ctx, sess, dev, ipInfo, "/Stopped", map[string]any{
+		"ItemId":        vid,
+		"MediaSourceId": sess.VirtualMediaSourceID,
+		"PlaySessionId": sess.ID,
+		"PositionTicks": int64(5000000),
+	})
+	if err != nil {
+		t.Fatalf("ForwardPlaybackEvent(/Stopped) failed: %v", err)
+	}
+	mu.Lock()
+	if len(reportedPaths) != 1 || reportedPaths[0] != "/emby/Sessions/Playing/Stopped" {
 		t.Fatalf("unexpected reported paths: %v", reportedPaths)
 	}
 	ev := reportedEvents[0]
 	mu.Unlock()
 	if ev["ItemId"] != "up-movie-42" || ev["MediaSourceId"] != "up-ms-4k" || ev["PlaySessionId"] != "up-play-sess-999" {
-		t.Fatalf("expected upstream IDs in forwarded playback event, got %+v", ev)
+		t.Fatalf("expected upstream IDs in forwarded stop release event, got %+v", ev)
+	}
+	if pos, ok := ev["PositionTicks"].(float64); !ok || pos != 0 {
+		t.Fatalf("expected PositionTicks=0 in protocol-only stop release, got %+v", ev["PositionTicks"])
 	}
 
 	// Verify stopping the first session frees quota and requesting the 2nd virtual MediaSourceId
@@ -1146,15 +1205,13 @@ func TestMultiUpstreamConcurrentAggregationAndPartialFailure(t *testing.T) {
 	ctx := context.Background()
 
 	var (
-		failA          atomic.Bool
-		failB          atomic.Bool
-		itemsHitsA     atomic.Int32
-		itemsHitsB     atomic.Int32
-		latestHitsB    atomic.Int32
-		mu             sync.Mutex
-		lastParentA    string
-		lastParentB    string
-		lastLatestParB string
+		failA       atomic.Bool
+		failB       atomic.Bool
+		itemsHitsA  atomic.Int32
+		itemsHitsB  atomic.Int32
+		latestHitsB atomic.Int32
+		mu          sync.Mutex
+		lastParentA string
 	)
 	failB.Store(true)
 
@@ -1231,9 +1288,6 @@ func TestMultiUpstreamConcurrentAggregationAndPartialFailure(t *testing.T) {
 			})
 		case "/emby/Users/up-b/Items":
 			itemsHitsB.Add(1)
-			mu.Lock()
-			lastParentB = r.URL.Query().Get("ParentId")
-			mu.Unlock()
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"TotalRecordCount": 2,
 				"Items": []map[string]any{
@@ -1243,9 +1297,6 @@ func TestMultiUpstreamConcurrentAggregationAndPartialFailure(t *testing.T) {
 			})
 		case "/emby/Users/up-b/Items/Latest":
 			latestHitsB.Add(1)
-			mu.Lock()
-			lastLatestParB = r.URL.Query().Get("ParentId")
-			mu.Unlock()
 			_ = json.NewEncoder(w).Encode([]map[string]any{
 				{"Id": "mov-b-1", "ParentId": "lib-b", "Name": "Beta One", "Type": "Movie", "DateCreated": "2026-03-01T10:00:00Z"},
 			})
@@ -1277,70 +1328,57 @@ func TestMultiUpstreamConcurrentAggregationAndPartialFailure(t *testing.T) {
 	defer tsB.Close()
 
 	alice, dev := env.createUserAndDevice(t, "alice-multi", "senplayer-1")
-	// Insert UpB (priority 20) before UpA (priority 10) to verify deterministic Priority sorting.
+	// Create UpB (priority 20) and UpA (priority 10), then designate UpA as the single Primary Catalog.
 	env.createAuthorizedUpstream(t, alice, "UpB", tsB.URL, 20, "alice_b", "", "tok-b", "up-b")
-	env.createAuthorizedUpstream(t, alice, "UpA", tsA.URL, 10, "alice_a", "", "tok-a", "up-a")
+	upA, _ := env.createAuthorizedUpstream(t, alice, "UpA", tsA.URL, 10, "alice_a", "", "tok-a", "up-a")
+	if err := env.store.SetPrimaryCatalog(ctx, upA.ID); err != nil {
+		t.Fatalf("SetPrimaryCatalog(UpA): %v", err)
+	}
 	ipInfo := clientip.Info{ClientRealIP: "203.0.113.20", RelayInboundIP: "10.0.0.1"}
 
-	// 1. Partial failure: UpA online + UpB returning 502 -> returns UpA's views cleanly without error.
+	// 1. Single Catalog browsing uses ONLY UpA (even while UpB returns 502) and never calls UpB.
 	viewsPartial, err := env.svc.GetViews(ctx, alice.ID, dev, ipInfo)
 	if err != nil {
-		t.Fatalf("GetViews partial failure should succeed with UpA, got err: %v", err)
+		t.Fatalf("GetViews with Primary Catalog UpA online should succeed, got err: %v", err)
 	}
 	partialItems := viewsPartial["Items"].([]any)
 	if len(partialItems) != 1 {
-		t.Fatalf("expected 1 view during partial failure, got %d (%+v)", len(partialItems), partialItems)
+		t.Fatalf("expected 1 primary catalog view, got %d (%+v)", len(partialItems), partialItems)
 	}
 	if name := partialItems[0].(map[string]any)["Name"]; name != "Movies" {
-		t.Fatalf("expected untagged single surviving view 'Movies', got %v", name)
+		t.Fatalf("expected primary catalog view 'Movies', got %v", name)
 	}
+	viewAVID := partialItems[0].(map[string]any)["Id"].(string)
 
-	// Other catalog endpoints are also partial-failure resilient.
+	// Other catalog endpoints route strictly to Primary Catalog UpA and ignore UpB's 502.
 	if latestPartial, err := env.svc.GetLatest(ctx, alice.ID, dev, ipInfo, nil); err != nil || len(latestPartial) != 1 {
-		t.Fatalf("GetLatest partial failure: len=%d err=%v", len(latestPartial), err)
+		t.Fatalf("GetLatest primary catalog: len=%d err=%v", len(latestPartial), err)
 	}
-	if resumePartial, err := env.svc.GetResume(ctx, alice.ID, dev, ipInfo, nil); err != nil || len(resumePartial["Items"].([]any)) != 1 {
-		t.Fatalf("GetResume partial failure: res=%+v err=%v", resumePartial, err)
+	// Resume and NextUp are strictly local SQLite per user (never inheriting upstream UpA state).
+	if resumePartial, err := env.svc.GetResume(ctx, alice.ID, dev, ipInfo, nil); err != nil || len(resumePartial["Items"].([]any)) != 0 {
+		t.Fatalf("GetResume clean local user: res=%+v err=%v", resumePartial, err)
 	}
-	if nextUpPartial, err := env.svc.GetNextUp(ctx, alice.ID, dev, ipInfo, nil); err != nil || len(nextUpPartial["Items"].([]any)) != 1 {
-		t.Fatalf("GetNextUp partial failure: res=%+v err=%v", nextUpPartial, err)
+	if nextUpPartial, err := env.svc.GetNextUp(ctx, alice.ID, dev, ipInfo, nil); err != nil || len(nextUpPartial["Items"].([]any)) != 0 {
+		t.Fatalf("GetNextUp clean local user: res=%+v err=%v", nextUpPartial, err)
 	}
+	// Search queries BOTH upstreams concurrently and tolerates UpB's 502 partial failure.
 	if hintsPartial, err := env.svc.GetSearchHints(ctx, alice.ID, dev, ipInfo, url.Values{"SearchTerm": {"One"}}); err != nil || len(hintsPartial["SearchHints"].([]any)) != 1 {
 		t.Fatalf("GetSearchHints partial failure: res=%+v err=%v", hintsPartial, err)
 	}
 
-	// 2. Both online: merges deterministically sorted by Priority/Name and tags [UpA] / [UpB].
+	// 2. Even with both upstreams online, GetViews still returns ONLY Primary Catalog UpA's views.
 	failB.Store(false)
+	env.cache.InvalidateUser(alice.ID)
 	viewsBoth, err := env.svc.GetViews(ctx, alice.ID, dev, ipInfo)
 	if err != nil {
 		t.Fatalf("GetViews with both upstreams online failed: %v", err)
 	}
 	bothItems := viewsBoth["Items"].([]any)
-	if len(bothItems) != 2 {
-		t.Fatalf("expected 2 merged views, got %d (%+v)", len(bothItems), bothItems)
-	}
-	vA := bothItems[0].(map[string]any)
-	vB := bothItems[1].(map[string]any)
-	if vA["Name"] != "Movies" || vB["Name"] != "TV Shows" {
-		t.Fatalf("expected unified virtual library names 'Movies', 'TV Shows' (no upstream prefix), got %v, %v", vA["Name"], vB["Name"])
-	}
-	viewAVID := vA["Id"].(string)
-	viewBVID := vB["Id"].(string)
-	if viewAVID == "" || viewBVID == "" || viewAVID == viewBVID {
-		t.Fatalf("expected distinct non-empty virtual IDs for views, got %q and %q", viewAVID, viewBVID)
+	if len(bothItems) != 1 || bothItems[0].(map[string]any)["Name"] != "Movies" || bothItems[0].(map[string]any)["Id"] != viewAVID {
+		t.Fatalf("expected strictly UpA's single primary view with stable ID %q, got %+v", viewAVID, bothItems)
 	}
 
-	// Calling GetViews again from cache must stay deterministic and never expose raw upstream prefixes.
-	viewsCached, err := env.svc.GetViews(ctx, alice.ID, dev, ipInfo)
-	if err != nil {
-		t.Fatalf("cached GetViews failed: %v", err)
-	}
-	cachedItems := viewsCached["Items"].([]any)
-	if cachedItems[0].(map[string]any)["Name"] != "Movies" || cachedItems[1].(map[string]any)["Name"] != "TV Shows" {
-		t.Fatalf("cached GetViews unexpected names: %+v", cachedItems)
-	}
-
-	// 3. Clicking into either virtual view routes GetItems strictly to the owning upstream.
+	// 3. Clicking into Primary Catalog view routes GetItems strictly to UpA (zero UpB hits).
 	beforeA, beforeB := itemsHitsA.Load(), itemsHitsB.Load()
 	itemsA, err := env.svc.GetItems(ctx, alice.ID, dev, ipInfo, true, url.Values{"ParentId": {viewAVID}})
 	if err != nil {
@@ -1359,85 +1397,36 @@ func TestMultiUpstreamConcurrentAggregationAndPartialFailure(t *testing.T) {
 		t.Fatalf("unexpected UpA items: %+v", itemsA)
 	}
 
-	beforeA, beforeB = itemsHitsA.Load(), itemsHitsB.Load()
-	itemsB, err := env.svc.GetItems(ctx, alice.ID, dev, ipInfo, true, url.Values{"ParentId": {viewBVID}})
-	if err != nil {
-		t.Fatalf("GetItems(viewB) failed: %v", err)
-	}
-	if itemsHitsB.Load() != beforeB+1 || itemsHitsA.Load() != beforeA {
-		t.Fatalf("expected GetItems(viewB) to route ONLY to UpB (hitsA=%d hitsB=%d)", itemsHitsA.Load()-beforeA, itemsHitsB.Load()-beforeB)
-	}
-	mu.Lock()
-	gotParentB := lastParentB
-	mu.Unlock()
-	if gotParentB != "lib-b" {
-		t.Fatalf("expected translated ParentId=lib-b on UpB, got %q", gotParentB)
-	}
-	if len(itemsB["Items"].([]any)) != 2 || itemsB["Items"].([]any)[0].(map[string]any)["Name"] != "Beta One" {
-		t.Fatalf("unexpected UpB items: %+v", itemsB)
-	}
-
-	// GetLatest with ParentId=viewBVID routes strictly to UpB with translated lib-b.
+	// 4. Normal unpinned GetLatest/GetResume/GetNextUp still query ONLY Primary Catalog UpA (zero UpB hits).
 	beforeLatestB := latestHitsB.Load()
-	latestB, err := env.svc.GetLatest(ctx, alice.ID, dev, ipInfo, url.Values{"ParentId": {viewBVID}})
-	if err != nil || len(latestB) != 1 || latestB[0]["Name"] != "Beta One" {
-		t.Fatalf("GetLatest(viewB) unexpected result: %+v err=%v", latestB, err)
+	latestPrimary, err := env.svc.GetLatest(ctx, alice.ID, dev, ipInfo, nil)
+	if err != nil || len(latestPrimary) != 1 || latestPrimary[0]["Name"] != "Alpha One" {
+		t.Fatalf("expected Primary Catalog latest [Alpha One], got %+v (err=%v)", latestPrimary, err)
 	}
-	mu.Lock()
-	gotLatestParB := lastLatestParB
-	mu.Unlock()
-	if latestHitsB.Load() != beforeLatestB+1 || gotLatestParB != "lib-b" {
-		t.Fatalf("expected GetLatest(viewB) routed to UpB with ParentId=lib-b, got hits=%d parent=%q", latestHitsB.Load()-beforeLatestB, gotLatestParB)
+	if latestHitsB.Load() != beforeLatestB {
+		t.Fatalf("GetLatest must not hit secondary upstream UpB, got %d extra hits", latestHitsB.Load()-beforeLatestB)
 	}
 
-	// 4. Unpinned GetItems fans out across both upstreams and respects StartIndex & Limit.
-	pagedItems, err := env.svc.GetItems(ctx, alice.ID, dev, ipInfo, true, url.Values{
-		"Recursive":  {"true"},
-		"StartIndex": {"1"},
-		"Limit":      {"2"},
-	})
-	if err != nil {
-		t.Fatalf("unpinned GetItems failed: %v", err)
-	}
-	pagedSlice := pagedItems["Items"].([]any)
-	if len(pagedSlice) != 2 {
-		t.Fatalf("expected 2 sliced items, got %d (%+v)", len(pagedSlice), pagedSlice)
-	}
-	if pagedSlice[0].(map[string]any)["Name"] != "Alpha Two" || pagedSlice[1].(map[string]any)["Name"] != "Beta One" {
-		t.Fatalf("unexpected paged items: %+v", pagedSlice)
-	}
-	if total := intVal(pagedItems["TotalRecordCount"]); total != 4 {
-		t.Fatalf("expected combined TotalRecordCount=4, got %d", total)
-	}
-
-	// Unpinned GetLatest, GetResume, GetNextUp, GetSearchHints merge both upstreams.
-	latestBoth, err := env.svc.GetLatest(ctx, alice.ID, dev, ipInfo, nil)
-	if err != nil || len(latestBoth) != 2 {
-		t.Fatalf("expected 2 merged latest items, got %d (err=%v)", len(latestBoth), err)
-	}
-	if latestBoth[0]["Name"] != "Beta One" || latestBoth[1]["Name"] != "Alpha One" {
-		t.Fatalf("expected newest-first merged latest order [Beta One, Alpha One], got [%v, %v]", latestBoth[0]["Name"], latestBoth[1]["Name"])
-	}
-
-	resumeBoth, err := env.svc.GetResume(ctx, alice.ID, dev, ipInfo, nil)
-	if err != nil || len(resumeBoth["Items"].([]any)) != 2 {
-		t.Fatalf("expected 2 merged resume items, got %+v (err=%v)", resumeBoth, err)
-	}
-	nextUpBoth, err := env.svc.GetNextUp(ctx, alice.ID, dev, ipInfo, nil)
-	if err != nil || len(nextUpBoth["Items"].([]any)) != 2 {
-		t.Fatalf("expected 2 merged nextup items, got %+v (err=%v)", nextUpBoth, err)
-	}
+	// 5. Federated Search (both /Search/Hints and /Items?SearchTerm=...) merges BOTH UpA and UpB!
 	hintsBoth, err := env.svc.GetSearchHints(ctx, alice.ID, dev, ipInfo, url.Values{"SearchTerm": {"One"}})
 	if err != nil || len(hintsBoth["SearchHints"].([]any)) != 2 {
-		t.Fatalf("expected 2 merged search hints, got %+v (err=%v)", hintsBoth, err)
+		t.Fatalf("expected 2 merged search hints across UpA+UpB, got %+v (err=%v)", hintsBoth, err)
+	}
+	searchItems, err := env.svc.GetItems(ctx, alice.ID, dev, ipInfo, true, url.Values{"SearchTerm": {"One"}, "Recursive": {"true"}})
+	if err != nil || len(searchItems["Items"].([]any)) < 2 {
+		t.Fatalf("expected federated GetItems?SearchTerm=One across UpA+UpB, got %+v (err=%v)", searchItems, err)
 	}
 
-	// 5. All upstreams failing returns an error instead of silently returning empty views.
+	// 6. Primary Catalog UpA failing causes GetViews to return an error (no silent fallback to UpB),
+	//    while federated Search STILL succeeds against online UpB!
 	env.cache.InvalidateUser(alice.ID)
 	failA.Store(true)
-	failB.Store(true)
 	if _, err := env.svc.GetViews(ctx, alice.ID, dev, ipInfo); err == nil {
-		t.Fatalf("expected GetViews to return error when ALL upstreams fail")
+		t.Fatalf("expected GetViews to return error when Primary Catalog UpA fails")
+	}
+	hintsSurvivingB, err := env.svc.GetSearchHints(ctx, alice.ID, dev, ipInfo, url.Values{"SearchTerm": {"Beta"}})
+	if err != nil || len(hintsSurvivingB["SearchHints"].([]any)) != 1 {
+		t.Fatalf("expected federated search to still succeed via UpB when Primary Catalog is down, got %+v (err=%v)", hintsSurvivingB, err)
 	}
 }
 
@@ -1587,7 +1576,6 @@ func TestBindableUpstreamDirectURL(t *testing.T) {
 		t.Fatalf("blank = %q, want empty", got)
 	}
 }
-
 
 func TestDiagnosticsEmby49DeviceProfileGetFallbackAndStageTags(t *testing.T) {
 	ctx := context.Background()
@@ -2128,10 +2116,20 @@ func TestVirtualLibraryFederationTenUpstreamsDeduplicationPaginationAndFailover(
 				})
 			case r.URL.Path == fmt.Sprintf("/emby/Users/up-u%d/Items", idx):
 				pid := r.URL.Query().Get("ParentId")
-				switch pid {
-				case libMovie:
+				st := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("SearchTerm")))
+				switch {
+				case st != "":
+					matched := make([]map[string]any, 0)
+					for _, it := range append(append([]map[string]any{}, movieItems...), tvItems...) {
+						if strings.Contains(strings.ToLower(fmt.Sprint(it["Name"])), st) ||
+							strings.Contains(strings.ToLower(fmt.Sprint(it["OriginalTitle"])), st) {
+							matched = append(matched, it)
+						}
+					}
+					_ = json.NewEncoder(w).Encode(map[string]any{"TotalRecordCount": len(matched), "Items": matched})
+				case pid == libMovie:
 					_ = json.NewEncoder(w).Encode(map[string]any{"TotalRecordCount": len(movieItems), "Items": movieItems})
-				case libTV:
+				case pid == libTV:
 					_ = json.NewEncoder(w).Encode(map[string]any{"TotalRecordCount": len(tvItems), "Items": tvItems})
 				default:
 					_ = json.NewEncoder(w).Encode(map[string]any{"TotalRecordCount": 0, "Items": []any{}})
@@ -2238,107 +2236,73 @@ func TestVirtualLibraryFederationTenUpstreamsDeduplicationPaginationAndFailover(
 		}
 	}
 
-	// 1. 10 upstreams × 5 libraries = 50 raw upstream libraries -> Client sees ONLY 5 Virtual Libraries!
+	// 1. 10 upstreams × 5 libraries = 50 raw libraries -> Single Catalog returns ONLY Primary Catalog (Emby00)'s 5 real libraries!
 	views, err := env.svc.GetViews(ctx, alice.ID, devAlice, ipInfo)
 	if err != nil {
-		t.Fatalf("GetViews across 10 upstreams: %v", err)
+		t.Fatalf("GetViews with 10 upstreams: %v", err)
 	}
 	viewItems := views["Items"].([]any)
 	if len(viewItems) != 5 {
-		t.Fatalf("expected strictly 5 Virtual Libraries (NOT 50 raw upstream libraries), got %d: %+v", len(viewItems), viewItems)
+		t.Fatalf("expected strictly Primary Catalog Emby00's 5 real libraries (NOT 50 raw libraries), got %d: %+v", len(viewItems), viewItems)
 	}
-	vlibIDByName := map[string]string{}
+	libIDByName := map[string]string{}
 	for _, elem := range viewItems {
 		m := elem.(map[string]any)
 		name := m["Name"].(string)
 		if strings.HasPrefix(name, "[") {
 			t.Fatalf("raw upstream prefix leaked into view name: %q", name)
 		}
-		vlibIDByName[name] = m["Id"].(string)
+		libIDByName[name] = m["Id"].(string)
 	}
-	moviesVLibID := vlibIDByName["Movies"]
-	tvVLibID := vlibIDByName["TV Shows"]
-	animeVLibID := vlibIDByName["Anime"]
-	if moviesVLibID == "" || tvVLibID == "" || animeVLibID == "" {
-		t.Fatalf("expected default virtual libraries present, got %+v", vlibIDByName)
-	}
-
-	// 2. Live fan-out global deduplication + global sorting + global pagination (zero duplicates, zero gaps!)
-	// 10 unique movies + 1 deduplicated "Dune: Part Two" (present on 5 upstreams) = 11 total unique movies!
-	collectAllPages := func(sortBy, sortOrder string, pageSize int) ([]string, []string) {
-		var ids, names []string
-		seen := map[string]bool{}
-		for start := 0; ; start += pageSize {
-			res, err := env.svc.GetItems(ctx, alice.ID, devAlice, ipInfo, true, url.Values{
-				"ParentId":   {moviesVLibID},
-				"SortBy":     {sortBy},
-				"SortOrder":  {sortOrder},
-				"StartIndex": {strconv.Itoa(start)},
-				"Limit":      {strconv.Itoa(pageSize)},
-				"Recursive":  {"true"},
-			})
-			if err != nil {
-				t.Fatalf("GetItems page start=%d: %v", start, err)
-			}
-			total := intVal(res["TotalRecordCount"])
-			if total != 11 {
-				t.Fatalf("expected deduplicated TotalRecordCount=11 across 10 upstreams, got %d", total)
-			}
-			pageItems := res["Items"].([]any)
-			if len(pageItems) == 0 {
-				break
-			}
-			for _, elem := range pageItems {
-				m := elem.(map[string]any)
-				id := m["Id"].(string)
-				if seen[id] {
-					t.Fatalf("cross-page duplicate detected! id=%q sort=%s/%s", id, sortBy, sortOrder)
-				}
-				seen[id] = true
-				ids = append(ids, id)
-				names = append(names, m["Name"].(string))
-			}
-			if len(ids) >= total {
-				break
-			}
-		}
-		if len(ids) != 11 {
-			t.Fatalf("expected 11 total items across pages with zero gaps, got %d", len(ids))
-		}
-		return ids, names
+	moviesLibID := libIDByName["4K 电影 0"]
+	tvLibID := libIDByName["美剧 0"]
+	if moviesLibID == "" || tvLibID == "" {
+		t.Fatalf("expected Primary Catalog real libraries present, got %+v", libIDByName)
 	}
 
-	liveIDsAsc, liveNamesAsc := collectAllPages("SortName", "Ascending", 3)
-	// "Dune: Part Two" (SortName "Dune Part Two") must sort FIRST before "Movie 00 Exclusive".."Movie 09 Exclusive"
-	if liveNamesAsc[0] != "Dune: Part Two" && liveNamesAsc[0] != "沙丘2" {
-		t.Fatalf("expected Dune: Part Two sorted first globally, got %v", liveNamesAsc)
-	}
-	duneVID := liveIDsAsc[0]
-
-	_, liveNamesDateDesc := collectAllPages("DateCreated", "Descending", 4)
-	if liveNamesDateDesc[0] != "Dune: Part Two" && liveNamesDateDesc[0] != "沙丘2" {
-		t.Fatalf("expected newest DateCreated (2026-02-01) first, got %v", liveNamesDateDesc)
-	}
-
-	// 3. Sync ALL 10 movie libraries into local SQLite index and verify IDENTICAL global pagination & IDs from SQLite index!
-	for i, up := range upstreams {
-		if err := env.svc.libSvc.SyncUpstreamLibrary(ctx, up.ID, fmt.Sprintf("u%d-lib-movies", i), "full"); err != nil {
-			t.Fatalf("sync up%d movies: %v", i, err)
-		}
-	}
-	idxIDsAsc, _ := collectAllPages("SortName", "Ascending", 3)
-	if idxIDsAsc[0] != duneVID {
-		t.Fatalf("indexed query Dune VID %q != live Dune VID %q", idxIDsAsc[0], duneVID)
-	}
-
-	// 4. Unified TV hierarchy across 2 upstreams: 1 Series -> 1 Season -> 2 deduplicated Episodes!
-	tvRes, err := env.svc.GetItems(ctx, alice.ID, devAlice, ipInfo, true, url.Values{"ParentId": {tvVLibID}})
+	// 2. Normal catalog browsing returns Primary Catalog Emby00's movies cleanly.
+	primaryMoviesRes, err := env.svc.GetItems(ctx, alice.ID, devAlice, ipInfo, true, url.Values{
+		"ParentId":  {moviesLibID},
+		"Recursive": {"true"},
+	})
 	if err != nil {
-		t.Fatalf("GetItems(TV Shows): %v", err)
+		t.Fatalf("GetItems(primary movies): %v", err)
+	}
+	if total := intVal(primaryMoviesRes["TotalRecordCount"]); total != 2 {
+		t.Fatalf("expected Primary Catalog Emby00 to return its 2 movies, got %d", total)
+	}
+	var duneVID string
+	for _, elem := range primaryMoviesRes["Items"].([]any) {
+		m := elem.(map[string]any)
+		if m["Name"] == "Dune: Part Two" || m["Name"] == "沙丘2" {
+			duneVID = m["Id"].(string)
+		}
+	}
+	if duneVID == "" {
+		t.Fatalf("expected Dune: Part Two in primary movies, got %+v", primaryMoviesRes)
+	}
+
+	// 3. Realtime federated search across ALL 10 upstreams deduplicates Dune: Part Two (on 5 upstreams) into 1 item!
+	searchItemsRes, err := env.svc.GetItems(ctx, alice.ID, devAlice, ipInfo, true, url.Values{
+		"SearchTerm": {"Dune"},
+		"Recursive":  {"true"},
+	})
+	if err != nil {
+		t.Fatalf("federated GetItems?SearchTerm=Dune: %v", err)
+	}
+	searchList := searchItemsRes["Items"].([]any)
+	if len(searchList) != 1 || searchList[0].(map[string]any)["Id"] != duneVID {
+		t.Fatalf("expected 1 deduplicated Dune item matching duneVID=%q across 5 upstreams, got %+v", duneVID, searchList)
+	}
+
+	// 4. TV hierarchy from Primary Catalog: 1 Series -> 1 Season -> Episodes!
+	tvRes, err := env.svc.GetItems(ctx, alice.ID, devAlice, ipInfo, true, url.Values{"ParentId": {tvLibID}})
+	if err != nil {
+		t.Fatalf("GetItems(primary TV): %v", err)
 	}
 	tvList := tvRes["Items"].([]any)
 	if len(tvList) != 1 {
-		t.Fatalf("expected 1 deduplicated Series across 2 upstreams, got %d (%+v)", len(tvList), tvList)
+		t.Fatalf("expected 1 Series from primary TV library, got %d (%+v)", len(tvList), tvList)
 	}
 	seriesVID := tvList[0].(map[string]any)["Id"].(string)
 
@@ -2348,7 +2312,7 @@ func TestVirtualLibraryFederationTenUpstreamsDeduplicationPaginationAndFailover(
 	}
 	seasonsList := seasonsRes["Items"].([]any)
 	if len(seasonsList) != 1 {
-		t.Fatalf("expected 1 unified Season 1 across 2 upstreams, got %d (%+v)", len(seasonsList), seasonsList)
+		t.Fatalf("expected 1 Season from primary series, got %d (%+v)", len(seasonsList), seasonsList)
 	}
 	season1VID := seasonsList[0].(map[string]any)["Id"].(string)
 
@@ -2357,11 +2321,8 @@ func TestVirtualLibraryFederationTenUpstreamsDeduplicationPaginationAndFailover(
 		t.Fatalf("GetEpisodes: %v", err)
 	}
 	epsList := epsRes["Items"].([]any)
-	if len(epsList) != 2 {
-		t.Fatalf("expected 2 unified episodes (S01E01 deduped + S01E02 from up1), got %d (%+v)", len(epsList), epsList)
-	}
-	if intVal(epsList[0].(map[string]any)["IndexNumber"]) != 1 || intVal(epsList[1].(map[string]any)["IndexNumber"]) != 2 {
-		t.Fatalf("episodes not sorted globally by IndexNumber: %+v", epsList)
+	if len(epsList) != 1 || intVal(epsList[0].(map[string]any)["IndexNumber"]) != 1 {
+		t.Fatalf("expected 1 episode from Primary Catalog Emby00, got %+v", epsList)
 	}
 
 	// 5. Search Hints deduplication across 5 upstreams -> strictly 1 SearchHint!
@@ -2375,26 +2336,22 @@ func TestVirtualLibraryFederationTenUpstreamsDeduplicationPaginationAndFailover(
 	}
 
 	// 6. Playback failover + multi-upstream MediaSource aggregation!
-	// First resolve with Upstream 0 failing -> must seamlessly fail over to Upstream 1!
+	// First resolve with Upstream 0 failing -> must seamlessly fail over to another eligible upstream holding Dune!
 	failUp1Playback.Store(true)
 	pbFailover, err := env.svc.ResolvePlayback(ctx, alice.ID, devAlice, ipInfo, duneVID, nil, nil, "")
 	if err != nil {
 		t.Fatalf("ResolvePlayback failover failed: %v", err)
 	}
-	if pbFailover.Session.UpstreamID != upstreams[1].ID {
-		t.Fatalf("expected failover to Emby01 (%s), got %s", upstreams[1].ID, pbFailover.Session.UpstreamID)
+	if pbFailover.Session.UpstreamID == upstreams[0].ID {
+		t.Fatalf("expected failover away from failing Emby00 (%s), still got Emby00", upstreams[0].ID)
 	}
-	// Clean up session so next playback can run cleanly.
 	_, _ = env.sessMgr.Stop(ctx, pbFailover.Session.ID, alice.ID, 0)
 
-	// Now bring Upstream 0 back online -> selects Upstream 0 AND includes alternate MediaSource from Upstream 1!
+	// Bring Upstream 0 back online -> Smart Auto resolves cleanly AND aggregates MediaSources from multiple upstreams!
 	failUp1Playback.Store(false)
 	pbPrimary, err := env.svc.ResolvePlayback(ctx, alice.ID, devAlice, ipInfo, duneVID, nil, nil, "")
 	if err != nil {
 		t.Fatalf("ResolvePlayback primary failed: %v", err)
-	}
-	if pbPrimary.Session.UpstreamID != upstreams[0].ID {
-		t.Fatalf("expected primary Emby00 (%s), got %s", upstreams[0].ID, pbPrimary.Session.UpstreamID)
 	}
 	msList := pbPrimary.Response["MediaSources"].([]any)
 	if len(msList) < 2 {
@@ -2402,37 +2359,21 @@ func TestVirtualLibraryFederationTenUpstreamsDeduplicationPaginationAndFailover(
 	}
 	_, _ = env.sessMgr.Stop(ctx, pbPrimary.Session.ID, alice.ID, 0)
 
-	// 7. Strict Per-User Virtual Library & Upstream Isolation:
-	// Restrict Anime Virtual Library strictly to Alice, and verify Bob (authorized only for Up0)
-	// cannot see Anime in GetViews, gets ErrItemUnauthorized on Anime, and sees ONLY Up0's 2 movies (not Up1..9)!
-	animeVL, err := env.store.GetVirtualLibrary(ctx, animeVLibID)
-	if err != nil {
-		t.Fatalf("get anime vlib: %v", err)
-	}
-	animeVL.AllowedUserIDsJSON = fmt.Sprintf(`[%q]`, alice.ID)
-	if err := env.store.UpdateVirtualLibrary(ctx, animeVL); err != nil {
-		t.Fatalf("restrict anime vlib: %v", err)
-	}
-	env.cache.InvalidateAll()
-
-	bobViews, err := env.svc.GetViews(ctx, bob.ID, devBob, ipInfo)
-	if err != nil {
-		t.Fatalf("bob GetViews: %v", err)
-	}
-	for _, elem := range bobViews["Items"].([]any) {
-		if elem.(map[string]any)["Id"] == animeVLibID {
-			t.Fatalf("Bob should NOT see Alice-restricted Anime virtual library!")
-		}
-	}
-	if _, err := env.svc.GetItems(ctx, bob.ID, devBob, ipInfo, true, url.Values{"ParentId": {animeVLibID}}); !errors.Is(err, metadata.ErrItemUnauthorized) {
-		t.Fatalf("expected ErrItemUnauthorized for Bob accessing restricted Anime library, got %v", err)
-	}
-	bobMovies, err := env.svc.GetItems(ctx, bob.ID, devBob, ipInfo, true, url.Values{"ParentId": {moviesVLibID}})
+	// 7. Strict Per-User Upstream Isolation:
+	// Bob (authorized only for Emby00) sees Emby00's movies via GetViews/GetItems and does NOT get Up1..9 exclusive movies via search!
+	bobMovies, err := env.svc.GetItems(ctx, bob.ID, devBob, ipInfo, true, url.Values{"ParentId": {moviesLibID}})
 	if err != nil {
 		t.Fatalf("bob GetItems(Movies): %v", err)
 	}
 	if got := intVal(bobMovies["TotalRecordCount"]); got != 2 {
 		t.Fatalf("Bob is only authorized for Up0 (2 movies), got %d: %+v", got, bobMovies)
+	}
+	bobSearch, err := env.svc.GetItems(ctx, bob.ID, devBob, ipInfo, true, url.Values{"SearchTerm": {"Movie 05"}, "Recursive": {"true"}})
+	if err != nil {
+		t.Fatalf("bob search: %v", err)
+	}
+	if got := len(bobSearch["Items"].([]any)); got != 0 {
+		t.Fatalf("Bob must NOT see unauthorized Up5 exclusive movie via search, got %+v", bobSearch)
 	}
 }
 
@@ -2682,5 +2623,234 @@ func TestMultiUpstreamLiveMediaSourceAggregationAndQuotaOrdering(t *testing.T) {
 	pbSources, _ := pb.Response["MediaSources"].([]any)
 	if len(pbSources) != 3 {
 		t.Fatalf("expected 3 aggregated MediaSources in PlaybackInfo, got %d: %+v", len(pbSources), pbSources)
+	}
+}
+
+func TestPlaybackInfoDoesNotAdvertiseSameOriginTokenizedURL(t *testing.T) {
+	const upToken = "ORIGIN_DIRECT_TOKEN_AABBCC"
+	env := newTestEnv(t)
+	ctx := context.Background()
+
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		path := strings.TrimPrefix(r.URL.Path, "/emby")
+		switch {
+		case strings.Contains(path, "/PlaybackInfo"):
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"PlaySessionId": "up-ps-direct",
+				"MediaSources": []map[string]any{
+					{"Id": "up-ms-direct", "Container": "mkv", "Bitrate": 8_000_000},
+				},
+			})
+		case strings.Contains(path, "/stream"):
+			hdrTok := strings.TrimSpace(r.Header.Get("X-Emby-Token"))
+			if hdrTok != "" && hdrTok != upToken {
+				w.WriteHeader(http.StatusUnauthorized)
+				_, _ = w.Write([]byte("Access token is invalid or expired."))
+				return
+			}
+			if hdrTok == "" && r.URL.Query().Get("api_key") != upToken {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			w.Header().Set("Content-Type", "video/x-matroska")
+			w.Header().Set("Accept-Ranges", "bytes")
+			w.Header().Set("Content-Range", "bytes 0-15/100")
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write([]byte("ORIGIN-DIRECT-OK"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(origin.Close)
+
+	alice, dev := env.createUserAndDevice(t, "alice-direct-inject", "sen-direct-inject")
+	dev.ClientName = "SenPlayer"
+	up, _ := env.createAuthorizedUpstream(t, alice, "ChilledOrigin", origin.URL, 10, "alice", "", upToken, "up-u-direct")
+	up.AllowDirectRedirect = true
+	up.AllowTokenRedirect = true
+	up.TransportMode = transport.PolicyAuto
+	if err := env.store.UpdateUpstream(ctx, up); err != nil {
+		t.Fatalf("UpdateUpstream: %v", err)
+	}
+
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	tm := transport.NewManager(env.store, env.upClient, config.Default().Transport, nil, logger)
+	tm.SetAllowPrivateRedirectTargetsForTest(true)
+	env.svc.SetTransportManager(tm)
+
+	vid, err := env.store.ResolveOrCreateVirtualItem(ctx, up.ID, "up-mov-direct", "", &storage.VirtualItem{
+		ItemType: "Movie",
+		Title:    "Origin Direct Film",
+	})
+	if err != nil {
+		t.Fatalf("ResolveOrCreateVirtualItem: %v", err)
+	}
+
+	ipInfo := clientip.Info{ClientRealIP: "198.51.100.20", RelayInboundIP: "10.0.0.1"}
+	res, err := env.svc.ResolvePlayback(ctx, alice.ID, dev, ipInfo, vid, nil, nil, "/emby")
+	if err != nil {
+		t.Fatalf("ResolvePlayback: %v", err)
+	}
+	t.Cleanup(func() { _, _ = env.sessMgr.Stop(ctx, res.Session.ID, alice.ID, 0) })
+
+	directURL, _ := res.Response["MediaSources"].([]any)[0].(map[string]any)["DirectStreamUrl"].(string)
+	if !strings.HasPrefix(directURL, origin.URL) {
+		t.Fatalf("expected origin DirectStreamUrl for tokenized origin-direct, got %q", directURL)
+	}
+	if !strings.Contains(directURL, "api_key=") {
+		t.Fatalf("origin DirectStreamUrl missing api_key: %q", directURL)
+	}
+
+	streamer := proxy.NewStreamer(env.upClient, env.sessMgr, nil, logger)
+	streamer.SetTransportManager(tm)
+	cc, err := env.svc.BuildSessionCallContext(ctx, res.Session, dev, ipInfo)
+	if err != nil {
+		t.Fatalf("BuildSessionCallContext: %v", err)
+	}
+	cc.Upstream.AllowTokenRedirect = true
+	cc.Upstream.AllowDirectRedirect = true
+	cc.Upstream.TransportMode = transport.PolicyAuto
+	cc.AccessToken = upToken
+
+	hdrReq := httptest.NewRequest(http.MethodGet, "/emby/Videos/"+vid+"/stream.mkv", nil)
+	hdrReq.Header.Set("Range", "bytes=0-15")
+	hdrReq.Header.Set("X-Emby-Token", "RELAY_LOCAL_USER_TOKEN_XYZ")
+	hdrReq.Header.Set("User-Agent", "SenPlayer/6.2.3")
+	hdrRec := httptest.NewRecorder()
+	streamer.ServeVideoStream(hdrRec, hdrReq, res.Session, cc, "mkv")
+	if hdrRec.Code != http.StatusPartialContent || hdrRec.Body.String() != "ORIGIN-DIRECT-OK" {
+		t.Fatalf("header-auth stream expected proxy 206 ORIGIN-DIRECT-OK, got %d %q", hdrRec.Code, hdrRec.Body.String())
+	}
+	if loc := hdrRec.Header().Get("Location"); loc != "" {
+		t.Fatalf("header-auth stream must not 302 (Location=%q)", loc)
+	}
+}
+
+func TestPlaybackInfoAdvertisesCrossOriginCDNURL(t *testing.T) {
+	env := newTestEnv(t)
+	ctx := context.Background()
+
+	cdn := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "video/x-matroska")
+		w.Header().Set("Accept-Ranges", "bytes")
+		w.Header().Set("Content-Range", "bytes 0-15/16")
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write([]byte("CCCCCCCCCCCCCCCC"))
+	}))
+	t.Cleanup(cdn.Close)
+
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		path := strings.TrimPrefix(r.URL.Path, "/emby")
+		switch {
+		case strings.Contains(path, "/PlaybackInfo"):
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"MediaSources": []map[string]any{{"Id": "ms-cdn", "Container": "mkv"}},
+			})
+		case strings.Contains(path, "/stream"):
+			w.Header().Set("Location", cdn.URL+"/file.mkv?sign=ok&expires=1999999999")
+			w.WriteHeader(http.StatusFound)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(origin.Close)
+
+	alice, dev := env.createUserAndDevice(t, "alice-cdn-inject", "sen-cdn-inject")
+	up, _ := env.createAuthorizedUpstream(t, alice, "CDNOrigin", origin.URL, 10, "alice", "", "tok-cdn", "up-u-cdn")
+	up.AllowDirectRedirect = true
+	up.DirectCDNDetected = true
+	up.DirectRedirectStatus = transport.StatusSupported
+	up.TransportMode = transport.PolicyAuto
+	if err := env.store.UpdateUpstream(ctx, up); err != nil {
+		t.Fatalf("UpdateUpstream: %v", err)
+	}
+	cdnExp := time.Now().UTC().Add(time.Hour)
+	if err := env.store.SaveUpstreamTransportCheck(ctx, &storage.UpstreamTransportCheck{
+		UpstreamID:      up.ID,
+		Status:          transport.StatusSupported,
+		HasCDNRedirect:  true,
+		SafeRedirectURL: true,
+		RangeSupported:  true,
+		RecommendedMode: "auto",
+		ExpiresAt:       &cdnExp,
+	}); err != nil {
+		t.Fatalf("SaveUpstreamTransportCheck: %v", err)
+	}
+
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	tm := transport.NewManager(env.store, env.upClient, config.Default().Transport, nil, logger)
+	tm.SetAllowPrivateRedirectTargetsForTest(true)
+	env.svc.SetTransportManager(tm)
+
+	vid, err := env.store.ResolveOrCreateVirtualItem(ctx, up.ID, "up-mov-cdn", "", &storage.VirtualItem{ItemType: "Movie", Title: "CDN Film"})
+	if err != nil {
+		t.Fatalf("ResolveOrCreateVirtualItem: %v", err)
+	}
+	res, err := env.svc.ResolvePlayback(ctx, alice.ID, dev, clientip.Info{ClientRealIP: "198.51.100.22"}, vid, nil, nil, "/emby")
+	if err != nil {
+		t.Fatalf("ResolvePlayback: %v", err)
+	}
+	t.Cleanup(func() { _, _ = env.sessMgr.Stop(ctx, res.Session.ID, alice.ID, 0) })
+	directURL, _ := res.Response["MediaSources"].([]any)[0].(map[string]any)["DirectStreamUrl"].(string)
+	if !strings.HasPrefix(directURL, "/emby/Videos/"+vid+"/stream") {
+		t.Fatalf("CDN DirectStreamUrl must stay on Relay so /Videos/stream can 302/proxy, got %q", directURL)
+	}
+	if strings.Contains(directURL, cdn.URL) {
+		t.Fatalf("must not advertise CDN URL in PlaybackInfo: %q", directURL)
+	}
+}
+
+func TestPlaybackInfoKeepsRelayURLWhenTokenRedirectDisabled(t *testing.T) {
+	const upToken = "ORIGIN_NO_INJECT_TOKEN"
+	env := newTestEnv(t)
+	ctx := context.Background()
+
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		path := strings.TrimPrefix(r.URL.Path, "/emby")
+		switch {
+		case strings.Contains(path, "/PlaybackInfo"):
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"MediaSources": []map[string]any{{"Id": "ms-off", "Container": "mkv"}},
+			})
+		case strings.Contains(path, "/stream"):
+			if r.Header.Get("X-Emby-Token") != upToken && r.URL.Query().Get("api_key") != upToken {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			w.Header().Set("Content-Type", "video/x-matroska")
+			w.Header().Set("Content-Range", "bytes 0-3/4")
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write([]byte("DATA"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(origin.Close)
+
+	alice, dev := env.createUserAndDevice(t, "alice-no-inject", "dev-no-inject")
+	up, _ := env.createAuthorizedUpstream(t, alice, "NoTokenRedirect", origin.URL, 10, "alice", "", upToken, "up-u-off")
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	tm := transport.NewManager(env.store, env.upClient, config.Default().Transport, nil, logger)
+	tm.SetAllowPrivateRedirectTargetsForTest(true)
+	env.svc.SetTransportManager(tm)
+
+	vid, err := env.store.ResolveOrCreateVirtualItem(ctx, up.ID, "up-mov-off", "", &storage.VirtualItem{ItemType: "Movie", Title: "No Inject"})
+	if err != nil {
+		t.Fatalf("ResolveOrCreateVirtualItem: %v", err)
+	}
+	res, err := env.svc.ResolvePlayback(ctx, alice.ID, dev, clientip.Info{ClientRealIP: "198.51.100.21"}, vid, nil, nil, "/emby")
+	if err != nil {
+		t.Fatalf("ResolvePlayback: %v", err)
+	}
+	t.Cleanup(func() { _, _ = env.sessMgr.Stop(ctx, res.Session.ID, alice.ID, 0) })
+	directURL, _ := res.Response["MediaSources"].([]any)[0].(map[string]any)["DirectStreamUrl"].(string)
+	if !strings.HasPrefix(directURL, "/emby/Videos/"+vid+"/stream") {
+		t.Fatalf("without allow_token_redirect DirectStreamUrl must stay on Relay, got %q", directURL)
+	}
+	if strings.Contains(directURL, upToken) {
+		t.Fatalf("leaked upstream token in DirectStreamUrl: %q", directURL)
 	}
 }

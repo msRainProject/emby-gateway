@@ -120,6 +120,7 @@ type Service struct {
 	activeSyncs map[string]context.CancelFunc
 	bgCtx       context.Context
 	bgCancel    context.CancelFunc
+	fullScanFn  func() bool
 }
 
 func NewService(
@@ -174,8 +175,32 @@ func (s *Service) RecoverStaleSyncs(ctx context.Context) (int64, error) {
 	return s.store.RecoverStaleLibrarySyncs(ctx)
 }
 
-// StartPeriodicSync periodically performs rate-limited incremental updates for libraries
-// that have opted into local indexing (sync_mode == "indexed").
+// SetFullLibraryScanProvider configures a runtime check controlling whether periodic
+// background library scanning is permitted (defaults to false to prevent upstream bans).
+func (s *Service) SetFullLibraryScanProvider(fn func() bool) {
+	if s == nil {
+		return
+	}
+	s.syncMu.Lock()
+	s.fullScanFn = fn
+	s.syncMu.Unlock()
+}
+
+func (s *Service) isFullLibraryScanEnabled() bool {
+	if s == nil {
+		return false
+	}
+	s.syncMu.Lock()
+	fn := s.fullScanFn
+	s.syncMu.Unlock()
+	if fn == nil {
+		return false
+	}
+	return fn()
+}
+
+// StartPeriodicSync periodically performs rate-limited incremental updates for completed indexed
+// libraries ONLY when full_library_scan is explicitly enabled.
 func (s *Service) StartPeriodicSync(ctx context.Context) {
 	if s == nil || s.store == nil {
 		return
@@ -190,6 +215,9 @@ func (s *Service) StartPeriodicSync(ctx context.Context) {
 		case <-s.bgCtx.Done():
 			return
 		case <-ticker.C:
+			if !s.isFullLibraryScanEnabled() {
+				continue
+			}
 			s.runPeriodicIncrementalPass(ctx)
 		}
 	}
@@ -203,10 +231,12 @@ func (s *Service) runPeriodicIncrementalPass(ctx context.Context) {
 	}
 	cutoff := time.Now().UTC().Add(-periodicIncrementalMinAge)
 	for _, st := range states {
-		if ctx.Err() != nil || s.bgCtx.Err() != nil {
+		if ctx.Err() != nil || s.bgCtx.Err() != nil || !s.isFullLibraryScanEnabled() {
 			return
 		}
-		if st.SyncMode != "indexed" || st.Status == "syncing" {
+		// Only run periodic incremental updates on already-completed indexed libraries;
+		// never escalate partial/failed libraries into full scans automatically.
+		if st.SyncMode != "indexed" || st.Status != "completed" {
 			continue
 		}
 		lastRef := st.LastIncrementalAt
@@ -553,7 +583,7 @@ func (s *Service) SyncUpstreamLibrary(ctx context.Context, upstreamID, upstreamL
 			"ParentId":         {upstreamLibraryID},
 			"Recursive":        {"true"},
 			"IncludeItemTypes": {"Movie,Series"},
-			"Fields":           {"ProviderIds,OriginalTitle,DateCreated,PremiereDate,SortName,Overview,CommunityRating"},
+			"Fields":           {"ProviderIds,OriginalTitle,DateCreated,PremiereDate,SortName,Overview,CommunityRating,MediaSources"},
 			"StartIndex":       {strconv.Itoa(offset)},
 			"Limit":            {strconv.Itoa(defaultSyncBatchSize)},
 		}

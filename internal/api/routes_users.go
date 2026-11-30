@@ -17,11 +17,14 @@ import (
 	"relay/internal/quota"
 	"relay/internal/session"
 	"relay/internal/storage"
+	"relay/internal/userstate"
 )
 
 type userListItem struct {
-	User        storage.User             `json:"user"`
-	Permissions []storage.UserPermission `json:"permissions"`
+	User         storage.User                `json:"user"`
+	Permissions  []storage.UserPermission    `json:"permissions"`
+	StateSummary *userstate.UserStateSummary `json:"state_summary,omitempty"`
+	OIDCIdentity *storage.UserOIDCIdentity   `json:"oidc_identity,omitempty"`
 }
 
 type createUserPayload struct {
@@ -92,15 +95,45 @@ func (h *Handler) handleListUsers(w http.ResponseWriter, r *http.Request) {
 		permsByUser[p.UserID] = append(permsByUser[p.UserID], p)
 	}
 
+	var summaries map[string]userstate.UserStateSummary
+	if h.deps.UserState != nil {
+		if loaded, sErr := h.deps.UserState.GetAllUserSummaries(ctx); sErr == nil {
+			summaries = loaded
+		} else {
+			h.deps.Logger.Warn("load user state summaries failed", "err", sErr)
+		}
+	}
+
+	oidcByUser := make(map[string]storage.UserOIDCIdentity)
+	if idents, oErr := h.deps.Store.ListAllOIDCIdentities(ctx); oErr == nil {
+		for _, idRec := range idents {
+			oidcByUser[idRec.UserID] = idRec
+		}
+	} else {
+		h.deps.Logger.Warn("load user oidc identities failed", "err", oErr)
+	}
+
 	items := make([]userListItem, 0, len(users))
 	for _, u := range users {
 		up := permsByUser[u.ID]
 		if up == nil {
 			up = []storage.UserPermission{}
 		}
+		var sumPtr *userstate.UserStateSummary
+		if summaries != nil {
+			s := summaries[u.ID]
+			sumPtr = &s
+		}
+		var oidcPtr *storage.UserOIDCIdentity
+		if idRec, ok := oidcByUser[u.ID]; ok {
+			copyRec := idRec
+			oidcPtr = &copyRec
+		}
 		items = append(items, userListItem{
-			User:        u,
-			Permissions: up,
+			User:         u,
+			Permissions:  up,
+			StateSummary: sumPtr,
+			OIDCIdentity: oidcPtr,
 		})
 	}
 

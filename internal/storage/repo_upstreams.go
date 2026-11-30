@@ -58,6 +58,10 @@ func (s *Store) CreateUpstream(ctx context.Context, up *Upstream) error {
 	if up.DirectRedirectStatus == "" {
 		up.DirectRedirectStatus = "unknown"
 	}
+	if !up.RolesExplicit && !up.PrimaryCatalog && !up.SearchEnabled && !up.PlaybackEnabled {
+		up.SearchEnabled = true
+		up.PlaybackEnabled = true
+	}
 	up.CreatedAt = now
 	up.UpdatedAt = now
 
@@ -67,22 +71,36 @@ func (s *Store) CreateUpstream(ctx context.Context, up *Upstream) error {
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	if up.PrimaryCatalog {
+		if _, err := tx.ExecContext(ctx, `UPDATE upstreams SET primary_catalog = 0, updated_at = ? WHERE primary_catalog = 1`, now); err != nil {
+			return err
+		}
+	} else if up.Enabled && !up.RolesExplicit {
+		var existingPrimary int
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(1) FROM upstreams WHERE primary_catalog = 1`).Scan(&existingPrimary); err == nil && existingPrimary == 0 {
+			up.PrimaryCatalog = true
+		}
+	}
+
 	_, err = tx.ExecContext(ctx, `
 		INSERT INTO upstreams (
-			id, name, base_url, enabled, priority, client_ip_mode, forward_real_ip, ip_forward_status,
+			id, name, base_url, enabled, priority, primary_catalog, search_enabled, playback_enabled,
+			client_ip_mode, forward_real_ip, ip_forward_status,
 			ip_forward_verified_at, last_observed_ip, allow_private_cidrs_json, custom_headers_json,
 			outbound_proxy_url, client_identity_json, connect_timeout_ms, request_timeout_ms, rate_limit_rps,
 			max_playback_sessions, max_devices, max_online_devices, bandwidth_limit_bps, traffic_limit_bytes,
 			library_scope_json, allow_auto_schedule, allow_full_sync,
-			transport_mode, allow_direct_redirect, direct_redirect_status,
+			transport_mode, allow_direct_redirect, allow_token_redirect, direct_redirect_status,
 			server_id, server_version, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		up.ID, up.Name, up.BaseURL, boolToInt(up.Enabled), up.Priority, up.ClientIPMode, boolToInt(up.ForwardRealIP), up.IPForwardStatus,
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		up.ID, up.Name, up.BaseURL, boolToInt(up.Enabled), up.Priority,
+		boolToInt(up.PrimaryCatalog), boolToInt(up.SearchEnabled), boolToInt(up.PlaybackEnabled),
+		up.ClientIPMode, boolToInt(up.ForwardRealIP), up.IPForwardStatus,
 		up.IPForwardVerifiedAt, up.LastObservedIP, up.AllowPrivateCIDRsJSON, up.CustomHeadersJSON,
 		up.OutboundProxyURL, up.ClientIdentityJSON, up.ConnectTimeoutMS, up.RequestTimeoutMS, up.RateLimitRPS,
 		up.MaxPlaybackSessions, up.MaxDevices, up.MaxOnlineDevices, up.BandwidthLimitBPS, up.TrafficLimitBytes,
 		up.LibraryScopeJSON, boolToInt(up.AllowAutoSchedule), boolToInt(up.AllowFullSync),
-		up.TransportMode, boolToInt(up.AllowDirectRedirect), up.DirectRedirectStatus,
+		up.TransportMode, boolToInt(up.AllowDirectRedirect), boolToInt(up.AllowTokenRedirect), up.DirectRedirectStatus,
 		up.ServerID, up.ServerVersion, now, now,
 	)
 	if err != nil {
@@ -123,26 +141,35 @@ func (s *Store) UpdateUpstream(ctx context.Context, up *Upstream) error {
 	if up.TransportMode == "" {
 		up.TransportMode = "inherit"
 	}
+	if up.PrimaryCatalog {
+		if _, err := tx.ExecContext(ctx, `UPDATE upstreams SET primary_catalog = 0, updated_at = ? WHERE primary_catalog = 1 AND id != ?`, now, up.ID); err != nil {
+			return err
+		}
+	}
 	res, err := tx.ExecContext(ctx, `
 		UPDATE upstreams SET
-			name = ?, base_url = ?, enabled = ?, priority = ?, client_ip_mode = ?, forward_real_ip = ?,
+			name = ?, base_url = ?, enabled = ?, priority = ?,
+			primary_catalog = ?, search_enabled = ?, playback_enabled = ?,
+			client_ip_mode = ?, forward_real_ip = ?,
 			ip_forward_status = ?, ip_forward_verified_at = ?, last_observed_ip = ?,
 			allow_private_cidrs_json = ?, custom_headers_json = ?, outbound_proxy_url = ?,
 			client_identity_json = ?, connect_timeout_ms = ?, request_timeout_ms = ?, rate_limit_rps = ?,
 			max_playback_sessions = ?, max_devices = ?, max_online_devices = ?,
 			bandwidth_limit_bps = ?, traffic_limit_bytes = ?, library_scope_json = ?,
 			allow_auto_schedule = ?, allow_full_sync = ?,
-			transport_mode = ?, allow_direct_redirect = ?,
+			transport_mode = ?, allow_direct_redirect = ?, allow_token_redirect = ?,
 			server_id = ?, server_version = ?, updated_at = ?
 		WHERE id = ?`,
-		up.Name, up.BaseURL, boolToInt(up.Enabled), up.Priority, up.ClientIPMode, boolToInt(up.ForwardRealIP),
+		up.Name, up.BaseURL, boolToInt(up.Enabled), up.Priority,
+		boolToInt(up.PrimaryCatalog), boolToInt(up.SearchEnabled), boolToInt(up.PlaybackEnabled),
+		up.ClientIPMode, boolToInt(up.ForwardRealIP),
 		up.IPForwardStatus, up.IPForwardVerifiedAt, up.LastObservedIP,
 		up.AllowPrivateCIDRsJSON, up.CustomHeadersJSON, up.OutboundProxyURL,
 		up.ClientIdentityJSON, up.ConnectTimeoutMS, up.RequestTimeoutMS, up.RateLimitRPS,
 		up.MaxPlaybackSessions, up.MaxDevices, up.MaxOnlineDevices,
 		up.BandwidthLimitBPS, up.TrafficLimitBytes, up.LibraryScopeJSON,
 		boolToInt(up.AllowAutoSchedule), boolToInt(up.AllowFullSync),
-		up.TransportMode, boolToInt(up.AllowDirectRedirect),
+		up.TransportMode, boolToInt(up.AllowDirectRedirect), boolToInt(up.AllowTokenRedirect),
 		up.ServerID, up.ServerVersion, now, up.ID,
 	)
 	if err != nil {
@@ -169,12 +196,13 @@ func (s *Store) DeleteUpstream(ctx context.Context, id string) error {
 }
 
 const upstreamSelectCols = `
-	id, name, base_url, enabled, priority, client_ip_mode, forward_real_ip, ip_forward_status,
+	id, name, base_url, enabled, priority, primary_catalog, search_enabled, playback_enabled,
+	client_ip_mode, forward_real_ip, ip_forward_status,
 	ip_forward_verified_at, last_observed_ip, allow_private_cidrs_json, custom_headers_json,
 	outbound_proxy_url, client_identity_json, connect_timeout_ms, request_timeout_ms, rate_limit_rps,
 	max_playback_sessions, max_devices, max_online_devices, bandwidth_limit_bps, traffic_limit_bytes,
 	library_scope_json, allow_auto_schedule, allow_full_sync,
-	transport_mode, allow_direct_redirect, direct_redirect_status, direct_cdn_detected,
+	transport_mode, allow_direct_redirect, allow_token_redirect, direct_redirect_status, direct_cdn_detected,
 	direct_ip_bound, direct_requires_auth_header, direct_range_supported,
 	direct_last_checked_at, direct_check_expires_at, direct_last_result,
 	direct_fail_reason, proxy_fallback_reason, last_success_transport_mode,
@@ -182,16 +210,17 @@ const upstreamSelectCols = `
 
 func scanUpstream(row interface{ Scan(dest ...any) error }) (*Upstream, error) {
 	var up Upstream
-	var enabled, fwd, autoSched, fullSync int
-	var allowDirect, cdnDet, ipBound, reqAuth, rangeSupp int
+	var enabled, primaryCat, searchEn, playEn, fwd, autoSched, fullSync int
+	var allowDirect, allowToken, cdnDet, ipBound, reqAuth, rangeSupp int
 	var verifiedAt, checkedAt, expiresAt sql.NullTime
 	err := row.Scan(
-		&up.ID, &up.Name, &up.BaseURL, &enabled, &up.Priority, &up.ClientIPMode, &fwd, &up.IPForwardStatus,
+		&up.ID, &up.Name, &up.BaseURL, &enabled, &up.Priority, &primaryCat, &searchEn, &playEn,
+		&up.ClientIPMode, &fwd, &up.IPForwardStatus,
 		&verifiedAt, &up.LastObservedIP, &up.AllowPrivateCIDRsJSON, &up.CustomHeadersJSON,
 		&up.OutboundProxyURL, &up.ClientIdentityJSON, &up.ConnectTimeoutMS, &up.RequestTimeoutMS, &up.RateLimitRPS,
 		&up.MaxPlaybackSessions, &up.MaxDevices, &up.MaxOnlineDevices, &up.BandwidthLimitBPS, &up.TrafficLimitBytes,
 		&up.LibraryScopeJSON, &autoSched, &fullSync,
-		&up.TransportMode, &allowDirect, &up.DirectRedirectStatus, &cdnDet,
+		&up.TransportMode, &allowDirect, &allowToken, &up.DirectRedirectStatus, &cdnDet,
 		&ipBound, &reqAuth, &rangeSupp,
 		&checkedAt, &expiresAt, &up.DirectLastResult,
 		&up.DirectFailReason, &up.ProxyFallbackReason, &up.LastSuccessTransportMode,
@@ -204,10 +233,14 @@ func scanUpstream(row interface{ Scan(dest ...any) error }) (*Upstream, error) {
 		return nil, err
 	}
 	up.Enabled = enabled != 0
+	up.PrimaryCatalog = primaryCat != 0
+	up.SearchEnabled = searchEn != 0
+	up.PlaybackEnabled = playEn != 0
 	up.ForwardRealIP = fwd != 0
 	up.AllowAutoSchedule = autoSched != 0
 	up.AllowFullSync = fullSync != 0
 	up.AllowDirectRedirect = allowDirect != 0
+	up.AllowTokenRedirect = allowToken != 0
 	up.DirectCDNDetected = cdnDet != 0
 	up.DirectIPBound = ipBound != 0
 	up.DirectRequiresAuthHeader = reqAuth != 0
@@ -225,6 +258,83 @@ func scanUpstream(row interface{ Scan(dest ...any) error }) (*Upstream, error) {
 		up.DirectCheckExpiresAt = &t
 	}
 	return &up, nil
+}
+
+// SetPrimaryCatalog atomically switches the single global Primary Catalog upstream.
+func (s *Store) SetPrimaryCatalog(ctx context.Context, upstreamID string) error {
+	now := time.Now().UTC()
+	tx, err := s.writer.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var exists int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(1) FROM upstreams WHERE id = ?`, upstreamID).Scan(&exists); err != nil {
+		return err
+	}
+	if exists == 0 {
+		return ErrNotFound
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE upstreams SET primary_catalog = 0, updated_at = ? WHERE primary_catalog = 1 AND id != ?`, now, upstreamID); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE upstreams SET primary_catalog = 1, updated_at = ? WHERE id = ?`, now, upstreamID); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// UpdateUpstreamRoles atomically updates role flags (primary_catalog, search_enabled, playback_enabled).
+func (s *Store) UpdateUpstreamRoles(ctx context.Context, upstreamID string, primaryCatalog, searchEnabled, playbackEnabled *bool) (*Upstream, error) {
+	now := time.Now().UTC()
+	tx, err := s.writer.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var curPrimary, curSearch, curPlay int
+	if err := tx.QueryRowContext(ctx, `SELECT primary_catalog, search_enabled, playback_enabled FROM upstreams WHERE id = ?`, upstreamID).Scan(&curPrimary, &curSearch, &curPlay); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrNotFound
+		}
+		return nil, err
+	}
+	nextPrimary := curPrimary != 0
+	nextSearch := curSearch != 0
+	nextPlay := curPlay != 0
+	if primaryCatalog != nil {
+		nextPrimary = *primaryCatalog
+	}
+	if searchEnabled != nil {
+		nextSearch = *searchEnabled
+	}
+	if playbackEnabled != nil {
+		nextPlay = *playbackEnabled
+	}
+	if nextPrimary {
+		if _, err := tx.ExecContext(ctx, `UPDATE upstreams SET primary_catalog = 0, updated_at = ? WHERE primary_catalog = 1 AND id != ?`, now, upstreamID); err != nil {
+			return nil, err
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE upstreams SET primary_catalog = ?, search_enabled = ?, playback_enabled = ?, updated_at = ?
+		WHERE id = ?`,
+		boolToInt(nextPrimary), boolToInt(nextSearch), boolToInt(nextPlay), now, upstreamID,
+	); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return s.GetUpstreamByID(ctx, upstreamID)
+}
+
+// GetPrimaryCatalogUpstream returns the single configured primary catalog upstream (if any).
+func (s *Store) GetPrimaryCatalogUpstream(ctx context.Context) (*Upstream, error) {
+	row := s.reader.QueryRowContext(ctx, `SELECT `+upstreamSelectCols+` FROM upstreams WHERE primary_catalog = 1 LIMIT 1`)
+	return scanUpstream(row)
 }
 
 func (s *Store) GetUpstreamByID(ctx context.Context, id string) (*Upstream, error) {
@@ -255,14 +365,24 @@ func (s *Store) UpsertUpstreamHealth(ctx context.Context, h *UpstreamHealth) err
 	if h.ID == "" {
 		h.ID = NewID()
 	}
+	apiLat := h.APILatencyMS
+	if apiLat <= 0 && h.LatencyMS > 0 {
+		apiLat = h.LatencyMS
+	}
 	_, err := s.writer.ExecContext(ctx, `
 		INSERT INTO upstream_health (
-			id, upstream_id, status, latency_ms, last_check_at, last_success_at,
+			id, upstream_id, status, latency_ms, api_latency_ms, media_ttfb_ms,
+			playback_success_count, playback_failure_count,
+			last_check_at, last_success_at,
 			last_error_code, last_error_message, consecutive_failures, movie_count, series_count, range_supported, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(upstream_id) DO UPDATE SET
 			status = excluded.status,
-			latency_ms = excluded.latency_ms,
+			latency_ms = CASE WHEN excluded.latency_ms > 0 THEN excluded.latency_ms ELSE upstream_health.latency_ms END,
+			api_latency_ms = CASE WHEN excluded.api_latency_ms > 0 THEN excluded.api_latency_ms ELSE upstream_health.api_latency_ms END,
+			media_ttfb_ms = CASE WHEN excluded.media_ttfb_ms > 0 THEN excluded.media_ttfb_ms ELSE upstream_health.media_ttfb_ms END,
+			playback_success_count = CASE WHEN excluded.playback_success_count > 0 THEN excluded.playback_success_count ELSE upstream_health.playback_success_count END,
+			playback_failure_count = CASE WHEN excluded.playback_failure_count > 0 THEN excluded.playback_failure_count ELSE upstream_health.playback_failure_count END,
 			last_check_at = excluded.last_check_at,
 			last_success_at = COALESCE(excluded.last_success_at, upstream_health.last_success_at),
 			last_error_code = excluded.last_error_code,
@@ -272,10 +392,91 @@ func (s *Store) UpsertUpstreamHealth(ctx context.Context, h *UpstreamHealth) err
 			series_count = CASE WHEN excluded.series_count > 0 THEN excluded.series_count ELSE upstream_health.series_count END,
 			range_supported = excluded.range_supported,
 			updated_at = excluded.updated_at`,
-		h.ID, h.UpstreamID, h.Status, h.LatencyMS, h.LastCheckAt, h.LastSuccessAt,
+		h.ID, h.UpstreamID, h.Status, h.LatencyMS, apiLat, h.MediaTTFBMS,
+		h.PlaybackSuccessCount, h.PlaybackFailureCount,
+		h.LastCheckAt, h.LastSuccessAt,
 		h.LastErrorCode, h.LastErrorMessage, h.ConsecutiveFailures, h.MovieCount, h.SeriesCount, boolToInt(h.RangeSupported), now,
 	)
 	return err
+}
+
+// RecordUpstreamAPILatency records an observed Emby API response latency (separate from media TTFB)
+// and updates real connectivity status without erasing media streaming telemetry.
+func (s *Store) RecordUpstreamAPILatency(ctx context.Context, upstreamID string, latencyMS int, ok bool, errCode, errMsg string) {
+	if upstreamID == "" {
+		return
+	}
+	now := time.Now().UTC()
+	if ok {
+		if latencyMS < 1 {
+			latencyMS = 1
+		}
+		_, _ = s.writer.ExecContext(ctx, `
+			INSERT INTO upstream_health (
+				id, upstream_id, status, latency_ms, api_latency_ms, last_check_at, last_success_at,
+				last_error_code, last_error_message, consecutive_failures, updated_at
+			) VALUES (?, ?, 'online', ?, ?, ?, ?, '', '', 0, ?)
+			ON CONFLICT(upstream_id) DO UPDATE SET
+				status = 'online',
+				latency_ms = ?,
+				api_latency_ms = CASE WHEN upstream_health.api_latency_ms > 0 THEN CAST((upstream_health.api_latency_ms * 2 + ?) / 3 AS INTEGER) ELSE ? END,
+				last_check_at = ?,
+				last_success_at = ?,
+				last_error_code = '',
+				last_error_message = '',
+				consecutive_failures = 0,
+				updated_at = ?`,
+			NewID(), upstreamID, latencyMS, latencyMS, now, now, now,
+			latencyMS, latencyMS, latencyMS, now, now, now,
+		)
+		return
+	}
+	_, _ = s.writer.ExecContext(ctx, `
+		INSERT INTO upstream_health (
+			id, upstream_id, status, last_check_at, last_error_code, last_error_message, consecutive_failures, updated_at
+		) VALUES (?, ?, 'degraded', ?, ?, ?, 1, ?)
+		ON CONFLICT(upstream_id) DO UPDATE SET
+			consecutive_failures = upstream_health.consecutive_failures + 1,
+			status = CASE WHEN upstream_health.consecutive_failures + 1 >= 3 THEN 'offline' ELSE 'degraded' END,
+			last_check_at = ?,
+			last_error_code = ?,
+			last_error_message = ?,
+			updated_at = ?`,
+		NewID(), upstreamID, now, errCode, errMsg, now,
+		now, errCode, errMsg, now,
+	)
+}
+
+// RecordUpstreamMediaTelemetry records media streaming TTFB and playback success/failure counts
+// independently from Emby control-plane API latency.
+func (s *Store) RecordUpstreamMediaTelemetry(ctx context.Context, upstreamID string, ttfbMS int, playbackOK bool) {
+	if upstreamID == "" {
+		return
+	}
+	now := time.Now().UTC()
+	succInc := 0
+	failInc := 0
+	if playbackOK {
+		succInc = 1
+	} else {
+		failInc = 1
+	}
+	_, _ = s.writer.ExecContext(ctx, `
+		INSERT INTO upstream_health (
+			id, upstream_id, status, media_ttfb_ms, playback_success_count, playback_failure_count, updated_at
+		) VALUES (?, ?, 'online', ?, ?, ?, ?)
+		ON CONFLICT(upstream_id) DO UPDATE SET
+			media_ttfb_ms = CASE
+				WHEN ? > 0 AND upstream_health.media_ttfb_ms > 0 THEN CAST((upstream_health.media_ttfb_ms * 2 + ?) / 3 AS INTEGER)
+				WHEN ? > 0 THEN ?
+				ELSE upstream_health.media_ttfb_ms
+			END,
+			playback_success_count = upstream_health.playback_success_count + ?,
+			playback_failure_count = upstream_health.playback_failure_count + ?,
+			updated_at = ?`,
+		NewID(), upstreamID, ttfbMS, succInc, failInc, now,
+		ttfbMS, ttfbMS, ttfbMS, ttfbMS, succInc, failInc, now,
+	)
 }
 
 func (s *Store) GetUpstreamHealth(ctx context.Context, upstreamID string) (*UpstreamHealth, error) {
@@ -283,10 +484,14 @@ func (s *Store) GetUpstreamHealth(ctx context.Context, upstreamID string) (*Upst
 	var lastCheck, lastSuccess sql.NullTime
 	var rangeSup int
 	err := s.reader.QueryRowContext(ctx, `
-		SELECT id, upstream_id, status, latency_ms, last_check_at, last_success_at,
+		SELECT id, upstream_id, status, latency_ms, api_latency_ms, media_ttfb_ms,
+			playback_success_count, playback_failure_count,
+			last_check_at, last_success_at,
 			last_error_code, last_error_message, consecutive_failures, movie_count, series_count, range_supported, updated_at
 		FROM upstream_health WHERE upstream_id = ?`, upstreamID).Scan(
-		&h.ID, &h.UpstreamID, &h.Status, &h.LatencyMS, &lastCheck, &lastSuccess,
+		&h.ID, &h.UpstreamID, &h.Status, &h.LatencyMS, &h.APILatencyMS, &h.MediaTTFBMS,
+		&h.PlaybackSuccessCount, &h.PlaybackFailureCount,
+		&lastCheck, &lastSuccess,
 		&h.LastErrorCode, &h.LastErrorMessage, &h.ConsecutiveFailures, &h.MovieCount, &h.SeriesCount, &rangeSup, &h.UpdatedAt,
 	)
 	if err != nil {
@@ -605,12 +810,14 @@ func (s *Store) ListAuthorizedUpstreamsForUser(ctx context.Context, userID strin
 		SELECT
 			p.id, p.user_id, p.upstream_id, p.upstream_account_id, p.access_mode, p.allowed_libraries_json,
 			p.can_playback, p.can_download, p.enabled, p.created_at, p.updated_at,
-			u.id, u.name, u.base_url, u.enabled, u.priority, u.client_ip_mode, u.forward_real_ip, u.ip_forward_status,
+			u.id, u.name, u.base_url, u.enabled, u.priority,
+			u.primary_catalog, u.search_enabled, u.playback_enabled,
+			u.client_ip_mode, u.forward_real_ip, u.ip_forward_status,
 			u.ip_forward_verified_at, u.last_observed_ip, u.allow_private_cidrs_json, u.custom_headers_json,
 			u.outbound_proxy_url, u.client_identity_json, u.connect_timeout_ms, u.request_timeout_ms, u.rate_limit_rps,
 			u.max_playback_sessions, u.max_devices, u.max_online_devices, u.bandwidth_limit_bps, u.traffic_limit_bytes,
 			u.library_scope_json, u.allow_auto_schedule, u.allow_full_sync,
-			u.transport_mode, u.allow_direct_redirect, u.direct_redirect_status, u.direct_cdn_detected,
+			u.transport_mode, u.allow_direct_redirect, u.allow_token_redirect, u.direct_redirect_status, u.direct_cdn_detected,
 			u.direct_ip_bound, u.direct_requires_auth_header, u.direct_range_supported,
 			u.direct_last_checked_at, u.direct_check_expires_at, u.direct_last_result,
 			u.direct_fail_reason, u.proxy_fallback_reason, u.last_success_transport_mode,
@@ -619,14 +826,16 @@ func (s *Store) ListAuthorizedUpstreamsForUser(ctx context.Context, userID strin
 			a.enabled, a.max_playback_sessions, a.max_devices, a.max_online_devices, a.bandwidth_limit_bps, a.traffic_limit_bytes,
 			a.status, a.last_auth_at, a.last_error, a.created_at, a.updated_at,
 			COALESCE(c.id, ''), COALESCE(c.encrypted_password, ''), COALESCE(c.encrypted_access_token, ''), COALESCE(c.key_version, 1),
-			COALESCE(h.status, 'unknown'), COALESCE(h.latency_ms, 0), COALESCE(h.range_supported, 0)
+			COALESCE(h.status, 'unknown'), COALESCE(h.latency_ms, 0), COALESCE(h.api_latency_ms, 0),
+			COALESCE(h.media_ttfb_ms, 0), COALESCE(h.playback_success_count, 0), COALESCE(h.playback_failure_count, 0),
+			COALESCE(h.consecutive_failures, 0), COALESCE(h.range_supported, 0)
 		FROM user_permissions p
 		JOIN upstreams u ON u.id = p.upstream_id
 		JOIN upstream_accounts a ON a.id = p.upstream_account_id
 		LEFT JOIN upstream_credentials c ON c.upstream_account_id = a.id
 		LEFT JOIN upstream_health h ON h.upstream_id = u.id
 		WHERE p.user_id = ? AND p.enabled = 1 AND u.enabled = 1 AND a.enabled = 1
-		ORDER BY u.priority ASC, u.name ASC`, userID)
+		ORDER BY u.primary_catalog DESC, u.priority ASC, u.name ASC`, userID)
 	if err != nil {
 		return nil, err
 	}
@@ -636,8 +845,8 @@ func (s *Store) ListAuthorizedUpstreamsForUser(ctx context.Context, userID strin
 	for rows.Next() {
 		var item AuthorizedUpstream
 		var pPlay, pDown, pEn int
-		var uEn, uFwd, uAuto, uFull int
-		var uAllowDir, uCDN, uIPBound, uReqAuth, uRange int
+		var uEn, uPrimary, uSearch, uPlay, uFwd, uAuto, uFull int
+		var uAllowDir, uAllowTok, uCDN, uIPBound, uReqAuth, uRange int
 		var uVer, uChkAt, uExpAt sql.NullTime
 		var aOwner sql.NullString
 		var aEn int
@@ -648,13 +857,14 @@ func (s *Store) ListAuthorizedUpstreamsForUser(ctx context.Context, userID strin
 			&item.Permission.AccessMode, &item.Permission.AllowedLibrariesJSON, &pPlay, &pDown, &pEn,
 			&item.Permission.CreatedAt, &item.Permission.UpdatedAt,
 			&item.Upstream.ID, &item.Upstream.Name, &item.Upstream.BaseURL, &uEn, &item.Upstream.Priority,
+			&uPrimary, &uSearch, &uPlay,
 			&item.Upstream.ClientIPMode, &uFwd, &item.Upstream.IPForwardStatus, &uVer, &item.Upstream.LastObservedIP,
 			&item.Upstream.AllowPrivateCIDRsJSON, &item.Upstream.CustomHeadersJSON, &item.Upstream.OutboundProxyURL,
 			&item.Upstream.ClientIdentityJSON, &item.Upstream.ConnectTimeoutMS, &item.Upstream.RequestTimeoutMS,
 			&item.Upstream.RateLimitRPS, &item.Upstream.MaxPlaybackSessions, &item.Upstream.MaxDevices,
 			&item.Upstream.MaxOnlineDevices, &item.Upstream.BandwidthLimitBPS, &item.Upstream.TrafficLimitBytes,
 			&item.Upstream.LibraryScopeJSON, &uAuto, &uFull,
-			&item.Upstream.TransportMode, &uAllowDir, &item.Upstream.DirectRedirectStatus, &uCDN,
+			&item.Upstream.TransportMode, &uAllowDir, &uAllowTok, &item.Upstream.DirectRedirectStatus, &uCDN,
 			&uIPBound, &uReqAuth, &uRange,
 			&uChkAt, &uExpAt, &item.Upstream.DirectLastResult,
 			&item.Upstream.DirectFailReason, &item.Upstream.ProxyFallbackReason, &item.Upstream.LastSuccessTransportMode,
@@ -666,7 +876,9 @@ func (s *Store) ListAuthorizedUpstreamsForUser(ctx context.Context, userID strin
 			&item.Account.TrafficLimitBytes, &item.Account.Status, &aLastAuth, &item.Account.LastError,
 			&item.Account.CreatedAt, &item.Account.UpdatedAt,
 			&item.Credential.ID, &item.Credential.EncryptedPassword, &item.Credential.EncryptedAccessToken, &item.Credential.KeyVersion,
-			&item.Health.Status, &item.Health.LatencyMS, &hRange,
+			&item.Health.Status, &item.Health.LatencyMS, &item.Health.APILatencyMS,
+			&item.Health.MediaTTFBMS, &item.Health.PlaybackSuccessCount, &item.Health.PlaybackFailureCount,
+			&item.Health.ConsecutiveFailures, &hRange,
 		); err != nil {
 			return nil, err
 		}
@@ -674,10 +886,14 @@ func (s *Store) ListAuthorizedUpstreamsForUser(ctx context.Context, userID strin
 		item.Permission.CanDownload = pDown != 0
 		item.Permission.Enabled = pEn != 0
 		item.Upstream.Enabled = uEn != 0
+		item.Upstream.PrimaryCatalog = uPrimary != 0
+		item.Upstream.SearchEnabled = uSearch != 0
+		item.Upstream.PlaybackEnabled = uPlay != 0
 		item.Upstream.ForwardRealIP = uFwd != 0
 		item.Upstream.AllowAutoSchedule = uAuto != 0
 		item.Upstream.AllowFullSync = uFull != 0
 		item.Upstream.AllowDirectRedirect = uAllowDir != 0
+		item.Upstream.AllowTokenRedirect = uAllowTok != 0
 		item.Upstream.DirectCDNDetected = uCDN != 0
 		item.Upstream.DirectIPBound = uIPBound != 0
 		item.Upstream.DirectRequiresAuthHeader = uReqAuth != 0

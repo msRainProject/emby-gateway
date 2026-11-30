@@ -508,6 +508,73 @@ func (c *Client) DoStreamHop(
 	return resp, forwardedIP, nil
 }
 
+// DoRedirectCompatProbe executes a single SSRF-guarded, non-following GET probe against a
+// candidate client redirect URL without attaching any upstream credentials, cookies, custom
+// upstream headers, or forwarded IP headers. Only bounded Range, User-Agent, and caller-supplied
+// synthetic (non-secret) Emby auth header placeholders are forwarded so Relay can honestly detect
+// whether a redirect target rejects headers that HTTP players carry across HTTP 302/307 redirects.
+// Caller owns resp.Body.Close() when err == nil.
+func (c *Client) DoRedirectCompatProbe(
+	ctx context.Context,
+	cc CallContext,
+	targetURL *url.URL,
+	probeHeaders http.Header,
+) (*http.Response, error) {
+	if targetURL == nil {
+		return nil, &UpstreamError{Category: CategoryNetwork, Message: "redirect compat probe target URL is nil"}
+	}
+	tr, guard, _, err := c.getTransport(cc.Upstream, true)
+	if err != nil {
+		return nil, ClassifyTransportError(err)
+	}
+	if _, err := guard.CheckHost(ctx, targetURL.Hostname()); err != nil {
+		return nil, ClassifyTransportError(err)
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL.String(), nil)
+	if err != nil {
+		return nil, ClassifyTransportError(err)
+	}
+
+	if probeHeaders != nil {
+		if rng := strings.TrimSpace(probeHeaders.Get("Range")); rng != "" && !containsCRLF(rng) {
+			req.Header.Set("Range", rng)
+		}
+		if ua := strings.TrimSpace(probeHeaders.Get("User-Agent")); ua != "" && len(ua) <= 256 && !containsCRLF(ua) {
+			req.Header.Set("User-Agent", ua)
+		}
+		// Only allow synthetic non-secret compatibility probe headers; strictly block any header
+		// value that matches or embeds the real upstream AccessToken or Password.
+		upTok := strings.TrimSpace(cc.AccessToken)
+		upPw := strings.TrimSpace(cc.Password)
+		for _, name := range []string{"X-Emby-Token", "X-MediaBrowser-Token", "X-Emby-Authorization", "Authorization"} {
+			v := strings.TrimSpace(probeHeaders.Get(name))
+			if v == "" || len(v) > 512 || containsCRLF(v) {
+				continue
+			}
+			if (len(upTok) >= 4 && strings.Contains(v, upTok)) || (len(upPw) >= 4 && strings.Contains(v, upPw)) {
+				continue
+			}
+			req.Header.Set(name, v)
+		}
+	}
+	if strings.TrimSpace(req.Header.Get("User-Agent")) == "" {
+		req.Header.Set("User-Agent", buildUserAgent(resolveDeviceAuth(cc)))
+	}
+
+	httpClient := &http.Client{
+		Transport: tr,
+		CheckRedirect: func(r *http.Request, via []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		return nil, ClassifyTransportError(err)
+	}
+	return resp, nil
+}
+
 // OpenStreamURL opens a long-lived stream against either a relative Emby path/query
 // (resolved against cc.Upstream.BaseURL via buildUpstreamURL) or an absolute http(s):// URL
 // (such as a DirectStreamUrl returned by PlaybackInfo). Absolute URLs are validated via
@@ -972,6 +1039,56 @@ func (c *Client) GetSearchHints(ctx context.Context, cc CallContext, query url.V
 	q := withDefaultUserID(query, cc.Account.UpstreamUserID)
 	var out map[string]any
 	_, _, err := c.DoJSON(ctx, cc, http.MethodGet, "/Search/Hints", q, nil, &out)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// GetGenres queries GET /Genres.
+func (c *Client) GetGenres(ctx context.Context, cc CallContext, query url.Values) (map[string]any, error) {
+	q := withDefaultUserID(query, cc.Account.UpstreamUserID)
+	var out map[string]any
+	_, _, err := c.DoJSON(ctx, cc, http.MethodGet, "/Genres", q, nil, &out)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// GetGenreByName queries GET /Genres/{name}.
+func (c *Client) GetGenreByName(ctx context.Context, cc CallContext, name string, query url.Values) (map[string]any, error) {
+	if strings.TrimSpace(name) == "" {
+		return nil, &UpstreamError{Category: CategoryNotFound, Message: "genre name is required"}
+	}
+	q := withDefaultUserID(query, cc.Account.UpstreamUserID)
+	var out map[string]any
+	_, _, err := c.DoJSON(ctx, cc, http.MethodGet, fmt.Sprintf("/Genres/%s", url.PathEscape(name)), q, nil, &out)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// GetPersons queries GET /Persons.
+func (c *Client) GetPersons(ctx context.Context, cc CallContext, query url.Values) (map[string]any, error) {
+	q := withDefaultUserID(query, cc.Account.UpstreamUserID)
+	var out map[string]any
+	_, _, err := c.DoJSON(ctx, cc, http.MethodGet, "/Persons", q, nil, &out)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// GetPersonByName queries GET /Persons/{name}.
+func (c *Client) GetPersonByName(ctx context.Context, cc CallContext, name string, query url.Values) (map[string]any, error) {
+	if strings.TrimSpace(name) == "" {
+		return nil, &UpstreamError{Category: CategoryNotFound, Message: "person name is required"}
+	}
+	q := withDefaultUserID(query, cc.Account.UpstreamUserID)
+	var out map[string]any
+	_, _, err := c.DoJSON(ctx, cc, http.MethodGet, fmt.Sprintf("/Persons/%s", url.PathEscape(name)), q, nil, &out)
 	if err != nil {
 		return nil, err
 	}

@@ -134,3 +134,19 @@ Invoke-RestMethod -Method Post -Uri "$RELAY_URL/emby/Sessions/Playing/Stopped" `
 ```
 
 > **验收判定**：若步骤 6 输出 `final_http=206 size_download=65536` 且 `remote_ip` 为 **CDN 边缘节点 IP（而非网关 VPS IP）**，同时 Relay 管理后台「播放会话」页中该会话显示 `CDN 直连` 且 `已传输 0 B`，即可确认外部客户端直连有效。若出现 `403`，请在管理后台将该上游的传输模式切换为 `Proxy Pass`（或将受影响的播放器名称加入全局设置中的「禁用直连客户端」列表）。
+
+---
+
+## 5. 2026-12-01 复测：header-auth 302 冲突与 PlaybackInfo 直链下发
+
+> 本轮在开发机对生产库只读副本做 `Range: bytes=0-65535` 实测（不打印 token / 完整 URL）。结论只描述行为，不把未上机的 SenPlayer 播放标成已验证。
+
+| 上游 | 无认证头 Range | 转发 `X-Emby-Token` | Smart Auto `/Videos/stream` | 说明 |
+| --- | --- | --- | --- | --- |
+| **A**（HTTP CDN 302） | `206` | CDN 忽略额外头 | `cdn_redirect` 302 | 原有直连路径仍可用 |
+| **C / D / E**（源站 `206` + `?api_key=`） | `206` | `401`/`403` | query-auth → `direct` 302；header-auth → Proxy Pass | HTTP 302 无法剥离自定义头 |
+| **F**（跨源 VOD `?api_key=`） | `206` | `401` | 同上 | 与 C/D/E 同类冲突 |
+| **B / G**（CDN 签名、无长期 `api_key`） | `206`/`200` | 目标忽略额外头 | `cdn_redirect` | 个别条目 `404`（strm 缺失）不改变协议结论 |
+
+**代码变更**：`PlaybackInfo` 在 Smart Auto 能证明 query-auth Range 成功时，把选中 `MediaSource.DirectStreamUrl`/`Path` 改写为该绝对 origin/CDN URL。SenPlayer 等 header-auth 播放器把它当新媒体请求打开，不再把 Relay 的 `X-Emby-Token` 跟到源站。`/Videos/stream` 仍保留 302 / Proxy Pass 回退。`allow_token_redirect` 仍是源站 tokenized URL 的显式 opt-in。客户端实机直连仍标 **未验证**。
+

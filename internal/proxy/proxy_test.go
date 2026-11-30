@@ -1298,6 +1298,76 @@ func TestServeVideoStream_SmartAutoCDNRedirectAndBindingReuse(t *testing.T) {
 	}
 }
 
+func TestServeVideoStream_PolicyDirectBindingReuse(t *testing.T) {
+	var authHits, unauthHits atomic.Int32
+	embySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		authenticated := r.Header.Get("X-Emby-Token") != "" ||
+			r.Header.Get("Authorization") != "" ||
+			r.Header.Get("X-Emby-Authorization") != ""
+		if authenticated {
+			authHits.Add(1)
+		} else {
+			unauthHits.Add(1)
+			if got := r.Header.Get("Range"); got != "bytes=0-65535" {
+				t.Errorf("unauthenticated proof Range = %q, want bytes=0-65535", got)
+			}
+		}
+		w.Header().Set("Content-Type", "video/x-matroska")
+		w.Header().Set("Content-Range", "bytes 0-10/100")
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write([]byte("DIRECT-DATA"))
+	}))
+	defer embySrv.Close()
+
+	fix := setupProxyFixture(t, embySrv.URL)
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	tm := transport.NewManager(fix.store, fix.upClient, config.Default().Transport, nil, logger)
+	tm.SetAllowPrivateRedirectTargetsForTest(true)
+	fix.streamer.SetTransportManager(tm)
+
+	sess := fix.createSession(t, "up-ps-direct")
+	sess.ClientName = "Infuse"
+	cc := fix.callContext()
+	cc.Upstream.TransportMode = transport.PolicyDirect
+	cc.Upstream.AllowDirectRedirect = true
+
+	// The first Range request performs the authenticated stream request and unauthenticated proof.
+	req1 := httptest.NewRequest(http.MethodGet, "/Videos/virt/stream.mkv", nil)
+	req1.Header.Set("Range", "bytes=0-65535")
+	rec1 := httptest.NewRecorder()
+	fix.streamer.ServeVideoStream(rec1, req1, sess, cc, "mkv")
+	if rec1.Code != http.StatusFound {
+		t.Fatalf("expected direct 302, got %d body=%s", rec1.Code, rec1.Body.String())
+	}
+	loc1 := rec1.Header().Get("Location")
+	if !strings.Contains(loc1, "/Videos/") || !strings.HasPrefix(loc1, embySrv.URL) {
+		t.Fatalf("unexpected direct Location header: %q", loc1)
+	}
+	if authHits.Load() != 1 || unauthHits.Load() != 1 {
+		t.Fatalf("expected one authenticated request and one unauthenticated proof, auth=%d unauth=%d", authHits.Load(), unauthHits.Load())
+	}
+
+	// A second seek in the same session reuses the verified direct binding.
+	req2 := httptest.NewRequest(http.MethodHead, "/Videos/virt/stream.mkv", nil)
+	req2.Header.Set("Range", "bytes=65536-131071")
+	rec2 := httptest.NewRecorder()
+	fix.streamer.ServeVideoStream(rec2, req2, sess, cc, "mkv")
+	if rec2.Code != http.StatusFound || rec2.Header().Get("Location") != loc1 {
+		t.Fatalf("expected binding reuse 302 to %q, got %d %q", loc1, rec2.Code, rec2.Header().Get("Location"))
+	}
+	if authHits.Load() != 1 || unauthHits.Load() != 1 {
+		t.Fatalf("expected direct binding reuse without another origin request, auth=%d unauth=%d", authHits.Load(), unauthHits.Load())
+	}
+
+	gotSess, err := fix.store.GetPlaybackSession(context.Background(), sess.ID)
+	if err != nil {
+		t.Fatalf("GetPlaybackSession: %v", err)
+	}
+	if gotSess.TransportMode != transport.ModeDirect || gotSess.BytesSent != 0 {
+		t.Fatalf("expected direct mode with 0 bytes_sent, got mode=%q bytes=%d", gotSess.TransportMode, gotSess.BytesSent)
+	}
+}
+
 func TestServeVideoStream_SmartAutoProxyFallbackNoDoubleFetch(t *testing.T) {
 	var hits atomic.Int32
 	embySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1339,5 +1409,83 @@ func TestServeVideoStream_SmartAutoProxyFallbackNoDoubleFetch(t *testing.T) {
 	}
 	if gotSess.TransportMode != transport.ModeProxy || gotSess.FallbackReason == "" || gotSess.BytesSent != 12 {
 		t.Fatalf("expected proxy fallback recorded with 12 bytes, got mode=%q fb=%q bytes=%d", gotSess.TransportMode, gotSess.FallbackReason, gotSess.BytesSent)
+	}
+}
+
+func TestServeVideoStream_HeadDoesNotPoisonBindingAndAuthHeaderIsolation(t *testing.T) {
+	const upToken = "UPSTREAM_BIND_TOKEN_12345"
+	var cdnHits, embyGetHits atomic.Int32
+	cdnSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		cdnHits.Add(1)
+		if hdr := strings.TrimSpace(r.Header.Get("X-Emby-Token")); hdr != "" && hdr != upToken {
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte("invalid token"))
+			return
+		}
+		w.Header().Set("Content-Type", "video/x-matroska")
+		w.Header().Set("Accept-Ranges", "bytes")
+		w.Header().Set("Content-Range", "bytes 0-5/6")
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write([]byte("CDNVID"))
+	}))
+	defer cdnSrv.Close()
+
+	embySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodHead {
+			w.Header().Set("Content-Type", "video/x-matroska")
+			w.Header().Set("Accept-Ranges", "bytes")
+			w.Header().Set("Content-Length", "6")
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		embyGetHits.Add(1)
+		w.Header().Set("Location", cdnSrv.URL+"/play/video/clip.mkv?api_key="+upToken)
+		w.WriteHeader(http.StatusFound)
+	}))
+	defer embySrv.Close()
+
+	fix := setupProxyFixture(t, embySrv.URL)
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	tm := transport.NewManager(fix.store, fix.upClient, config.Default().Transport, nil, logger)
+	tm.SetAllowPrivateRedirectTargetsForTest(true)
+	fix.streamer.SetTransportManager(tm)
+
+	sess := fix.createSession(t, "up-ps-head-iso")
+	sess.ClientName = "SenPlayer"
+	cc := fix.callContext()
+	cc.AccessToken = upToken
+	cc.Upstream.TransportMode = transport.PolicyAuto
+	cc.Upstream.AllowDirectRedirect = true
+	cc.Upstream.AllowTokenRedirect = true
+
+	// 1. Initial HEAD returns 200 metadata cleanly and MUST NOT cache a redirect binding.
+	headReq := httptest.NewRequest(http.MethodHead, "/Videos/virt/stream.mkv", nil)
+	headRec := httptest.NewRecorder()
+	fix.streamer.ServeVideoStream(headRec, headReq, sess, cc, "mkv")
+	if headRec.Code != http.StatusOK {
+		t.Fatalf("HEAD status=%d, want 200", headRec.Code)
+	}
+	if _, hasBinding := fix.sm.GetRedirectBinding(sess.ID); hasBinding {
+		t.Fatalf("HEAD must not create a session redirect binding")
+	}
+
+	// 2. Query-only GET resolves 302 to CDN and caches RedirectBinding.
+	getClean := httptest.NewRequest(http.MethodGet, "/Videos/virt/stream.mkv", nil)
+	getClean.Header.Set("Range", "bytes=0-5")
+	recClean := httptest.NewRecorder()
+	fix.streamer.ServeVideoStream(recClean, getClean, sess, cc, "mkv")
+	if recClean.Code != http.StatusFound || !strings.HasPrefix(recClean.Header().Get("Location"), cdnSrv.URL) {
+		t.Fatalf("expected 302 to CDN, got %d loc=%q", recClean.Code, recClean.Header().Get("Location"))
+	}
+
+	// 3. Subsequent GET carrying X-Emby-Token MUST NOT reuse the query-only binding; it detects
+	//    the CDN's 401 on forwarded X-Emby-Token and falls back smoothly to Proxy Pass (206 CDNVID)!
+	getHdr := httptest.NewRequest(http.MethodGet, "/Videos/virt/stream.mkv", nil)
+	getHdr.Header.Set("Range", "bytes=0-5")
+	getHdr.Header.Set("X-Emby-Token", "RELAY_LOCAL_USER_TOKEN_XYZ")
+	recHdr := httptest.NewRecorder()
+	fix.streamer.ServeVideoStream(recHdr, getHdr, sess, cc, "mkv")
+	if recHdr.Code != http.StatusPartialContent || recHdr.Body.String() != "CDNVID" {
+		t.Fatalf("expected seamless Proxy Pass 206 'CDNVID' when client sends X-Emby-Token, got %d body=%q", recHdr.Code, recHdr.Body.String())
 	}
 }

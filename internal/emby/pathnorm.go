@@ -136,6 +136,10 @@ func NormalizeEmbyPath(rawPath string) (canonicalPath string, usedEmbyPrefix boo
 					switch strings.ToLower(segs[2]) {
 					case "views":
 						segs[2] = "Views"
+					case "genres":
+						segs[2] = "Genres"
+					case "persons":
+						segs[2] = "Persons"
 					case "items":
 						segs[2] = "Items"
 						if len(segs) >= 4 {
@@ -159,6 +163,11 @@ func NormalizeEmbyPath(rawPath string) (canonicalPath string, usedEmbyPrefix boo
 						if len(segs) >= 5 && strings.EqualFold(segs[4], "delete") {
 							segs[4] = "Delete"
 						}
+					case "shows":
+						segs[2] = "Shows"
+						if len(segs) >= 4 && strings.EqualFold(segs[3], "nextup") {
+							segs[3] = "NextUp"
+						}
 					}
 				}
 			}
@@ -171,8 +180,15 @@ func NormalizeEmbyPath(rawPath string) (canonicalPath string, usedEmbyPrefix boo
 
 	case "items":
 		segs[0] = "Items"
-		// segs[1] is {ItemId} — preserve exact case!
-		if len(segs) >= 3 {
+		if len(segs) == 2 {
+			switch strings.ToLower(segs[1]) {
+			case "latest":
+				segs[1] = "Latest"
+			case "resume":
+				segs[1] = "Resume"
+			}
+		} else if len(segs) >= 3 {
+			// segs[1] is {ItemId} — preserve exact case!
 			switch strings.ToLower(segs[2]) {
 			case "playbackinfo":
 				segs[2] = "PlaybackInfo"
@@ -188,6 +204,16 @@ func NormalizeEmbyPath(rawPath string) (canonicalPath string, usedEmbyPrefix boo
 				}
 			}
 		}
+		return "/" + strings.Join(segs, "/"), usedEmbyPrefix, true
+
+	case "genres":
+		segs[0] = "Genres"
+		// segs[1] (if present) is {name} — preserve exact case!
+		return "/" + strings.Join(segs, "/"), usedEmbyPrefix, true
+
+	case "persons":
+		segs[0] = "Persons"
+		// segs[1] (if present) is {name} — preserve exact case!
 		return "/" + strings.Join(segs, "/"), usedEmbyPrefix, true
 
 	case "shows":

@@ -11,7 +11,10 @@ import (
 
 	"relay/internal/clientip"
 	"relay/internal/config"
+	"relay/internal/federation"
+	"relay/internal/metadata"
 	"relay/internal/metrics"
+	"relay/internal/oidc"
 	"relay/internal/quota"
 	"relay/internal/storage"
 	"relay/internal/transport"
@@ -61,12 +64,40 @@ type eventTicketResponse struct {
 }
 
 type updateSettingsRequest struct {
-	PublicURL                *string   `json:"public_url"`
-	ServerName               *string   `json:"server_name"`
-	TrustedProxies           *[]string `json:"trusted_proxies"`
-	MaskLogIPs               *bool     `json:"mask_log_ips"`
-	TransportDefaultMode     *string   `json:"transport_default_mode"`
-	TransportDisabledClients *[]string `json:"transport_disabled_clients"`
+	PublicURL                   *string   `json:"public_url"`
+	ServerName                  *string   `json:"server_name"`
+	TrustedProxies              *[]string `json:"trusted_proxies"`
+	MaskLogIPs                  *bool     `json:"mask_log_ips"`
+	TransportDefaultMode        *string   `json:"transport_default_mode"`
+	TransportDisabledClients    *[]string `json:"transport_disabled_clients"`
+	SearchMaxConcurrency        *int      `json:"search_max_concurrency"`
+	SearchUpstreamTimeoutMS     *int      `json:"search_upstream_timeout_ms"`
+	SearchGracePeriodMS         *int      `json:"search_grace_period_ms"`
+	SearchTotalTimeoutMS        *int      `json:"search_total_timeout_ms"`
+	SearchCacheTTLSeconds       *int      `json:"search_cache_ttl_seconds"`
+	SearchMaxResultsPerUpstream *int      `json:"search_max_results_per_upstream"`
+	SearchBackgroundCompletion  *bool     `json:"search_background_completion"`
+	SearchDeduplication         *bool     `json:"search_deduplication"`
+	SearchFullLibraryScan       *bool     `json:"search_full_library_scan"`
+	SchedulerDefaultMode        *string   `json:"scheduler_default_mode"`
+	OIDCEnabled                 *bool     `json:"oidc_enabled"`
+	OIDCProviderName            *string   `json:"oidc_provider_name"`
+	OIDCIssuer                  *string   `json:"oidc_issuer"`
+	OIDCClientID                *string   `json:"oidc_client_id"`
+	OIDCClientSecret            *string   `json:"oidc_client_secret"`
+	OIDCClearClientSecret       *bool     `json:"oidc_clear_client_secret"`
+	OIDCTokenAuthMethod         *string   `json:"oidc_token_auth_method"`
+	OIDCScopes                  *string   `json:"oidc_scopes"`
+	OIDCRedirectURI             *string   `json:"oidc_redirect_uri"`
+}
+
+type searchDiagnoseRequest struct {
+	Query            string   `json:"query"`
+	Mode             string   `json:"mode"` // items | hints
+	ItemTypes        []string `json:"item_types"`
+	VirtualLibraryID string   `json:"virtual_library_id"`
+	Limit            int      `json:"limit"`
+	BypassCache      bool     `json:"bypass_cache"`
 }
 
 func (h *Handler) handleOverview(w http.ResponseWriter, r *http.Request) {
@@ -359,7 +390,10 @@ func isValidAuditCategory(c string) bool {
 }
 
 func (h *Handler) handleGetSettings(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, h.CurrentSettings())
+	s := h.CurrentSettings()
+	s.OIDCEffectiveRedirectURI = h.effectiveOIDCRedirectURI(r)
+	s.OIDCBackchannelLogoutURI = h.effectiveOIDCBackchannelLogoutURI(r)
+	writeJSON(w, http.StatusOK, s)
 }
 
 func (h *Handler) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
@@ -414,7 +448,7 @@ func (h *Handler) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 	if req.TransportDefaultMode != nil {
 		norm, ok := transport.NormalizePolicyMode(*req.TransportDefaultMode, false)
 		if !ok {
-			writeError(w, http.StatusBadRequest, "invalid_transport_mode", "transport_default_mode must be auto, redirect, or proxy")
+			writeError(w, http.StatusBadRequest, "invalid_transport_mode", "transport_default_mode must be auto, redirect, direct, or proxy (relay)")
 			return
 		}
 		next.TransportDefaultMode = norm
@@ -438,6 +472,189 @@ func (h *Handler) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 		next.TransportDisabledClients = cleaned
 	}
 
+	searchChanged := false
+	if req.SearchMaxConcurrency != nil {
+		v := *req.SearchMaxConcurrency
+		if v < 1 || v > 32 {
+			writeError(w, http.StatusBadRequest, "invalid_search_setting", "search_max_concurrency must be between 1 and 32")
+			return
+		}
+		next.SearchMaxConcurrency = v
+		searchChanged = true
+	}
+	if req.SearchUpstreamTimeoutMS != nil {
+		v := *req.SearchUpstreamTimeoutMS
+		if v < 500 || v > 30000 {
+			writeError(w, http.StatusBadRequest, "invalid_search_setting", "search_upstream_timeout_ms must be between 500 and 30000")
+			return
+		}
+		next.SearchUpstreamTimeoutMS = v
+		searchChanged = true
+	}
+	if req.SearchGracePeriodMS != nil {
+		v := *req.SearchGracePeriodMS
+		if v < 0 || v > 10000 {
+			writeError(w, http.StatusBadRequest, "invalid_search_setting", "search_grace_period_ms must be between 0 and 10000")
+			return
+		}
+		next.SearchGracePeriodMS = v
+		searchChanged = true
+	}
+	if req.SearchTotalTimeoutMS != nil {
+		v := *req.SearchTotalTimeoutMS
+		if v < 1000 || v > 30000 {
+			writeError(w, http.StatusBadRequest, "invalid_search_setting", "search_total_timeout_ms must be between 1000 and 30000")
+			return
+		}
+		next.SearchTotalTimeoutMS = v
+		searchChanged = true
+	}
+	if next.SearchTotalTimeoutMS < next.SearchUpstreamTimeoutMS {
+		next.SearchTotalTimeoutMS = next.SearchUpstreamTimeoutMS
+	}
+	if req.SearchCacheTTLSeconds != nil {
+		v := *req.SearchCacheTTLSeconds
+		if v < 0 || v > 600 {
+			writeError(w, http.StatusBadRequest, "invalid_search_setting", "search_cache_ttl_seconds must be between 0 and 600")
+			return
+		}
+		next.SearchCacheTTLSeconds = v
+		searchChanged = true
+	}
+	if req.SearchMaxResultsPerUpstream != nil {
+		v := *req.SearchMaxResultsPerUpstream
+		if v < 10 || v > 200 {
+			writeError(w, http.StatusBadRequest, "invalid_search_setting", "search_max_results_per_upstream must be between 10 and 200")
+			return
+		}
+		next.SearchMaxResultsPerUpstream = v
+		searchChanged = true
+	}
+	if req.SearchBackgroundCompletion != nil {
+		next.SearchBackgroundCompletion = *req.SearchBackgroundCompletion
+		searchChanged = true
+	}
+	if req.SearchDeduplication != nil {
+		next.SearchDeduplication = *req.SearchDeduplication
+		searchChanged = true
+	}
+	if req.SearchFullLibraryScan != nil {
+		next.SearchFullLibraryScan = *req.SearchFullLibraryScan
+		searchChanged = true
+	}
+
+	schedulerChanged := false
+	if req.SchedulerDefaultMode != nil {
+		norm, ok := normalizeSchedulerDefaultMode(*req.SchedulerDefaultMode)
+		if !ok {
+			writeError(w, http.StatusBadRequest, "invalid_scheduler_mode", "scheduler_default_mode must be balanced, quality_first, speed_first, or primary_first")
+			return
+		}
+		if next.SchedulerDefaultMode != norm {
+			schedulerChanged = true
+		}
+		next.SchedulerDefaultMode = norm
+	}
+
+	h.settingsMu.RLock()
+	nextOIDCSecret := h.oidcClientSecret
+	h.settingsMu.RUnlock()
+	oidcSecretChanged := false
+
+	if req.OIDCEnabled != nil {
+		next.OIDCEnabled = *req.OIDCEnabled
+	}
+	if req.OIDCProviderName != nil {
+		name := strings.TrimSpace(*req.OIDCProviderName)
+		if name == "" {
+			name = "Identity"
+		}
+		next.OIDCProviderName = name
+	}
+	if req.OIDCIssuer != nil {
+		rawIssuer := strings.TrimSpace(*req.OIDCIssuer)
+		if rawIssuer == "" {
+			next.OIDCIssuer = ""
+		} else {
+			normIssuer, err := oidc.NormalizeIssuer(rawIssuer)
+			if err != nil {
+				writeError(w, http.StatusBadRequest, "invalid_oidc_issuer", err.Error())
+				return
+			}
+			next.OIDCIssuer = normIssuer
+		}
+	}
+	if req.OIDCClientID != nil {
+		next.OIDCClientID = strings.TrimSpace(*req.OIDCClientID)
+	}
+	if req.OIDCTokenAuthMethod != nil {
+		normMethod, err := oidc.ValidateTokenAuthMethod(*req.OIDCTokenAuthMethod)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "invalid_oidc_auth_method", err.Error())
+			return
+		}
+		next.OIDCTokenAuthMethod = normMethod
+	}
+	if req.OIDCScopes != nil {
+		normScopes, err := oidc.NormalizeScopes(*req.OIDCScopes)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "invalid_oidc_scopes", err.Error())
+			return
+		}
+		next.OIDCScopes = normScopes
+	}
+	if req.OIDCRedirectURI != nil {
+		normRedir, err := oidc.ValidateRedirectURI(*req.OIDCRedirectURI)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "invalid_oidc_redirect_uri", err.Error())
+			return
+		}
+		next.OIDCRedirectURI = normRedir
+	}
+	if req.OIDCClearClientSecret != nil && *req.OIDCClearClientSecret {
+		nextOIDCSecret = ""
+		oidcSecretChanged = true
+	} else if req.OIDCClientSecret != nil {
+		trimmedSecret := strings.TrimSpace(*req.OIDCClientSecret)
+		if trimmedSecret != "" {
+			nextOIDCSecret = trimmedSecret
+			oidcSecretChanged = true
+		}
+	}
+	next.OIDCHasClientSecret = nextOIDCSecret != ""
+
+	if next.OIDCEnabled {
+		if _, err := oidc.NormalizeIssuer(next.OIDCIssuer); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid_oidc_config", "a valid HTTPS OIDC issuer is required when OIDC is enabled")
+			return
+		}
+		if next.OIDCClientID == "" {
+			writeError(w, http.StatusBadRequest, "invalid_oidc_config", "oidc_client_id is required when OIDC is enabled")
+			return
+		}
+		if next.OIDCTokenAuthMethod != "none" && nextOIDCSecret == "" {
+			writeError(w, http.StatusBadRequest, "invalid_oidc_config", "oidc_client_secret is required unless token_auth_method is none")
+			return
+		}
+	}
+
+	var encryptedOIDCSecret string
+	if oidcSecretChanged {
+		if nextOIDCSecret != "" {
+			if h.deps.Cipher == nil {
+				writeError(w, http.StatusInternalServerError, "cipher_unavailable", "master key cipher is unavailable to encrypt OIDC client secret")
+				return
+			}
+			enc, err := h.deps.Cipher.Encrypt(nextOIDCSecret)
+			if err != nil {
+				h.deps.Logger.Error("encrypt oidc client secret failed", "err", err)
+				writeError(w, http.StatusInternalServerError, "internal_error", "failed to encrypt OIDC client secret")
+				return
+			}
+			encryptedOIDCSecret = enc
+		}
+	}
+
 	// Persist settings to system_settings atomically in a single transaction, then apply live.
 	pairs := []struct {
 		key string
@@ -449,6 +666,29 @@ func (h *Handler) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 		{settingKeyMaskLogIPs, next.MaskLogIPs},
 		{settingKeyTransportDefaultMode, next.TransportDefaultMode},
 		{settingKeyTransportDisabledClients, next.TransportDisabledClients},
+		{settingKeySearchMaxConcurrency, next.SearchMaxConcurrency},
+		{settingKeySearchUpstreamTimeoutMS, next.SearchUpstreamTimeoutMS},
+		{settingKeySearchGracePeriodMS, next.SearchGracePeriodMS},
+		{settingKeySearchTotalTimeoutMS, next.SearchTotalTimeoutMS},
+		{settingKeySearchCacheTTLSeconds, next.SearchCacheTTLSeconds},
+		{settingKeySearchMaxResultsPerUp, next.SearchMaxResultsPerUpstream},
+		{settingKeySearchBgCompletion, next.SearchBackgroundCompletion},
+		{settingKeySearchDeduplication, next.SearchDeduplication},
+		{settingKeySearchFullLibraryScan, next.SearchFullLibraryScan},
+		{settingKeySchedulerDefaultMode, next.SchedulerDefaultMode},
+		{settingKeyOIDCEnabled, next.OIDCEnabled},
+		{settingKeyOIDCProviderName, next.OIDCProviderName},
+		{settingKeyOIDCIssuer, next.OIDCIssuer},
+		{settingKeyOIDCClientID, next.OIDCClientID},
+		{settingKeyOIDCTokenAuthMethod, next.OIDCTokenAuthMethod},
+		{settingKeyOIDCScopes, next.OIDCScopes},
+		{settingKeyOIDCRedirectURI, next.OIDCRedirectURI},
+	}
+	if oidcSecretChanged {
+		pairs = append(pairs, struct {
+			key string
+			val any
+		}{settingKeyOIDCClientSecretEnc, encryptedOIDCSecret})
 	}
 	encodedPairs := make(map[string]string, len(pairs))
 	for _, p := range pairs {
@@ -476,14 +716,43 @@ func (h *Handler) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 
 	h.settingsMu.Lock()
 	h.settings = SystemSettings{
-		PublicURL:                next.PublicURL,
-		ServerName:               next.ServerName,
-		TrustedProxies:           append([]string(nil), next.TrustedProxies...),
-		MaskLogIPs:               next.MaskLogIPs,
-		TransportDefaultMode:     next.TransportDefaultMode,
-		TransportDisabledClients: append([]string(nil), next.TransportDisabledClients...),
+		PublicURL:                   next.PublicURL,
+		ServerName:                  next.ServerName,
+		TrustedProxies:              append([]string(nil), next.TrustedProxies...),
+		MaskLogIPs:                  next.MaskLogIPs,
+		TransportDefaultMode:        next.TransportDefaultMode,
+		TransportDisabledClients:    append([]string(nil), next.TransportDisabledClients...),
+		SearchMaxConcurrency:        next.SearchMaxConcurrency,
+		SearchUpstreamTimeoutMS:     next.SearchUpstreamTimeoutMS,
+		SearchGracePeriodMS:         next.SearchGracePeriodMS,
+		SearchTotalTimeoutMS:        next.SearchTotalTimeoutMS,
+		SearchCacheTTLSeconds:       next.SearchCacheTTLSeconds,
+		SearchMaxResultsPerUpstream: next.SearchMaxResultsPerUpstream,
+		SearchBackgroundCompletion:  next.SearchBackgroundCompletion,
+		SearchDeduplication:         next.SearchDeduplication,
+		SearchFullLibraryScan:       next.SearchFullLibraryScan,
+		SchedulerDefaultMode:        next.SchedulerDefaultMode,
+		OIDCEnabled:                 next.OIDCEnabled,
+		OIDCProviderName:            next.OIDCProviderName,
+		OIDCIssuer:                  next.OIDCIssuer,
+		OIDCClientID:                next.OIDCClientID,
+		OIDCHasClientSecret:         next.OIDCHasClientSecret,
+		OIDCTokenAuthMethod:         next.OIDCTokenAuthMethod,
+		OIDCScopes:                  next.OIDCScopes,
+		OIDCRedirectURI:             next.OIDCRedirectURI,
 	}
+	h.oidcClientSecret = nextOIDCSecret
 	h.settingsMu.Unlock()
+
+	if h.deps.OIDC != nil {
+		if err := h.deps.OIDC.UpdateConfig(h.currentOIDCRuntimeConfig()); err != nil {
+			h.deps.Logger.Warn("failed to hot-reload OIDC service config", "err", err)
+		}
+	}
+
+	if searchChanged || schedulerChanged {
+		h.invalidateFederationCache()
+	}
 
 	ac, _ := authFromContext(r.Context())
 	actorID := ""
@@ -494,12 +763,67 @@ func (h *Handler) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 	h.recordAudit(r.Context(), "system", "info", actorID, "", ipInfo.ClientRealIP, "settings.update",
 		"Gateway runtime settings updated",
 		map[string]any{
-			"server_name":           next.ServerName,
-			"public_url":            next.PublicURL,
-			"trusted_proxies_count": len(next.TrustedProxies),
-			"mask_log_ips":          next.MaskLogIPs,
+			"server_name":            next.ServerName,
+			"public_url":             next.PublicURL,
+			"trusted_proxies_count":  len(next.TrustedProxies),
+			"mask_log_ips":           next.MaskLogIPs,
+			"search_grace_ms":        next.SearchGracePeriodMS,
+			"search_deduplication":   next.SearchDeduplication,
+			"search_full_scan":       next.SearchFullLibraryScan,
+			"scheduler_default_mode": next.SchedulerDefaultMode,
+			"oidc_enabled":           next.OIDCEnabled,
+			"oidc_issuer":            next.OIDCIssuer,
+			"oidc_secret_updated":    oidcSecretChanged,
 		},
 	)
 
-	writeJSON(w, http.StatusOK, h.CurrentSettings())
+	respSettings := h.CurrentSettings()
+	respSettings.OIDCEffectiveRedirectURI = h.effectiveOIDCRedirectURI(r)
+	respSettings.OIDCBackchannelLogoutURI = h.effectiveOIDCBackchannelLogoutURI(r)
+	writeJSON(w, http.StatusOK, respSettings)
+}
+
+func (h *Handler) handleDiagnoseSearch(w http.ResponseWriter, r *http.Request) {
+	if h.deps.Federation == nil {
+		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "federation service unavailable")
+		return
+	}
+	ac, ok := authFromContext(r.Context())
+	if !ok || ac.User == nil {
+		writeError(w, http.StatusUnauthorized, "unauthorized", "authentication required")
+		return
+	}
+
+	var req searchDiagnoseRequest
+	if err := decodeJSON(w, r, &req); err != nil {
+		return
+	}
+	query := strings.TrimSpace(req.Query)
+	if query == "" {
+		writeError(w, http.StatusBadRequest, "invalid_query", "query must not be empty")
+		return
+	}
+
+	report, err := h.deps.Federation.DiagnoseSearch(r.Context(), ac.User.ID, nil, h.resolveClientIP(r), federation.SearchDiagnoseOptions{
+		Query:            query,
+		Mode:             req.Mode,
+		ItemTypes:        req.ItemTypes,
+		VirtualLibraryID: strings.TrimSpace(req.VirtualLibraryID),
+		Limit:            req.Limit,
+		BypassCache:      req.BypassCache,
+	})
+	if err != nil {
+		switch {
+		case err == federation.ErrNoAuthorizedUpstream:
+			writeError(w, http.StatusBadRequest, "no_authorized_upstream", "current admin user has no authorized upstream servers configured")
+		case err == metadata.ErrItemNotFound:
+			writeError(w, http.StatusNotFound, "not_found", "virtual library not found")
+		case err == metadata.ErrItemUnauthorized:
+			writeError(w, http.StatusForbidden, "forbidden", "virtual library is disabled or not permitted")
+		default:
+			writeError(w, http.StatusBadGateway, "search_failed", err.Error())
+		}
+		return
+	}
+	writeJSON(w, http.StatusOK, report)
 }

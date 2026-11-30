@@ -22,10 +22,70 @@ export type AuditCategory =
   | 'network_error'
   | 'quota_error';
 export type AuditLevel = 'info' | 'warn' | 'error';
-export type TransportPolicyMode = 'inherit' | 'auto' | 'redirect' | 'proxy';
-export type TransportDefaultMode = 'auto' | 'redirect' | 'proxy';
+export type TransportPolicyMode = 'inherit' | 'auto' | 'redirect' | 'direct' | 'proxy';
+export type TransportDefaultMode = 'auto' | 'redirect' | 'direct' | 'proxy';
 export type TransportRuntimeMode = 'direct' | 'cdn_redirect' | 'proxy';
 export type DirectRedirectStatus = 'supported' | 'unsupported' | 'conditional' | 'unknown' | 'failed';
+export type SchedulerDefaultMode = 'balanced' | 'quality_first' | 'speed_first' | 'primary_first';
+export type OIDCTokenAuthMethod = 'client_secret_basic' | 'client_secret_post' | 'none';
+
+export interface UserOIDCIdentity {
+  id: string;
+  user_id: string;
+  issuer: string;
+  subject: string;
+  display_name?: string;
+  preferred_username?: string;
+  display_email?: string;
+  last_used_at?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface OIDCOptionsResponse {
+  enabled: boolean;
+  provider_name?: string;
+  issuer?: string;
+}
+
+export interface OIDCExchangeResponse extends AuthResponse {
+  return_to?: string;
+}
+
+export interface OIDCAccountStatusResponse {
+  enabled: boolean;
+  provider_name: string;
+  issuer: string;
+  identity: UserOIDCIdentity | null;
+}
+
+export interface OIDCStartBindResponse {
+  authorize_url: string;
+  expires_in: number;
+}
+
+export interface OIDCProbeReport {
+  ok: boolean;
+  issuer: string;
+  authorization_endpoint?: string;
+  token_endpoint?: string;
+  userinfo_endpoint?: string;
+  jwks_uri?: string;
+  pkce_s256_supported: boolean;
+  backchannel_logout_supported: boolean;
+  token_auth_methods_supported?: string[];
+  configured_auth_method_matched: boolean;
+  jwks_key_count: number;
+  latency_ms: number;
+  error?: string;
+}
+
+export interface AccountChangePasswordResponse {
+  user: User;
+  token: string;
+  csrf_token: string;
+  revoked_tokens: number;
+}
 
 export interface User {
   id: string;
@@ -76,6 +136,9 @@ export interface Upstream {
   base_url: string;
   enabled: boolean;
   priority: number;
+  primary_catalog: boolean;
+  search_enabled: boolean;
+  playback_enabled: boolean;
   client_ip_mode: ClientIPMode;
   forward_real_ip: boolean;
   ip_forward_status: IPForwardStatus;
@@ -99,6 +162,7 @@ export interface Upstream {
   allow_full_sync?: boolean;
   transport_mode?: TransportPolicyMode;
   allow_direct_redirect?: boolean;
+  allow_token_redirect?: boolean;
   direct_redirect_status?: DirectRedirectStatus;
   direct_cdn_detected?: boolean;
   direct_ip_bound?: boolean;
@@ -121,6 +185,10 @@ export interface UpstreamHealth {
   upstream_id?: string;
   status: UpstreamHealthStatus;
   latency_ms: number;
+  api_latency_ms?: number;
+  media_ttfb_ms?: number;
+  playback_success_count?: number;
+  playback_failure_count?: number;
   last_check_at?: string | null;
   last_success_at?: string | null;
   last_error_code?: string;
@@ -162,6 +230,9 @@ export interface UpstreamPayload {
   base_url: string;
   enabled: boolean;
   priority: number;
+  primary_catalog?: boolean;
+  search_enabled?: boolean;
+  playback_enabled?: boolean;
   client_ip_mode: ClientIPMode;
   forward_real_ip: boolean;
   allow_private_cidrs: string[];
@@ -175,9 +246,16 @@ export interface UpstreamPayload {
   max_online_devices: number;
   transport_mode?: TransportPolicyMode;
   allow_direct_redirect?: boolean;
+  allow_token_redirect?: boolean;
   // Optional initial account on create
   account?: UpstreamAccountPayload;
   initial_account?: UpstreamAccountPayload;
+}
+
+export interface UpstreamRolesPayload {
+  primary_catalog?: boolean;
+  search_enabled?: boolean;
+  playback_enabled?: boolean;
 }
 
 export interface UpstreamAccountPayload {
@@ -241,9 +319,54 @@ export interface UserPermission {
   updated_at?: string;
 }
 
+export interface UserStateSummary {
+  history_count: number;
+  played_count: number;
+  resume_count: number;
+  favorites_count: number;
+  last_played_at?: string | null;
+}
+
+export type WatchHistoryTab = 'history' | 'resume' | 'favorites' | 'played';
+
+export interface WatchHistoryItemView {
+  gateway_item_id: string;
+  item_type: string;
+  title: string;
+  original_title?: string;
+  series_id?: string;
+  series_name?: string;
+  season_number?: number;
+  episode_number?: number;
+  production_year?: number;
+  position_ticks: number;
+  runtime_ticks: number;
+  played_percentage: number;
+  played: boolean;
+  is_favorite: boolean;
+  play_count: number;
+  has_history: boolean;
+  last_played_at?: string | null;
+  favorited_at?: string | null;
+  last_upstream_id?: string;
+  last_upstream_name?: string;
+  has_poster: boolean;
+}
+
+export interface WatchHistoryResponse {
+  tab: WatchHistoryTab;
+  items: WatchHistoryItemView[];
+  total: number;
+  limit: number;
+  offset: number;
+  summary: UserStateSummary;
+}
+
 export interface UserListItem {
   user: User;
   permissions: UserPermission[];
+  state_summary?: UserStateSummary;
+  oidc_identity?: UserOIDCIdentity | null;
 }
 
 export interface CreateUserPayload {
@@ -408,6 +531,97 @@ export interface SystemSettings {
   mask_log_ips: boolean;
   transport_default_mode?: TransportDefaultMode;
   transport_disabled_clients?: string[];
+  search_max_concurrency?: number;
+  search_upstream_timeout_ms?: number;
+  search_grace_period_ms?: number;
+  search_total_timeout_ms?: number;
+  search_cache_ttl_seconds?: number;
+  search_max_results_per_upstream?: number;
+  search_background_completion?: boolean;
+  search_deduplication?: boolean;
+  search_full_library_scan?: boolean;
+  scheduler_default_mode?: SchedulerDefaultMode;
+  oidc_enabled?: boolean;
+  oidc_provider_name?: string;
+  oidc_issuer?: string;
+  oidc_client_id?: string;
+  oidc_has_client_secret?: boolean;
+  oidc_token_auth_method?: OIDCTokenAuthMethod;
+  oidc_scopes?: string;
+  oidc_redirect_uri?: string;
+  oidc_effective_redirect_uri?: string;
+  oidc_backchannel_logout_uri?: string;
+}
+
+export interface UpdateSettingsPayload extends SystemSettings {
+  oidc_client_secret?: string;
+  oidc_clear_client_secret?: boolean;
+}
+
+export interface SearchSourceRef {
+  upstream_id: string;
+  upstream_name: string;
+  upstream_item_id: string;
+  upstream_library_id?: string;
+  edition_tag?: string;
+  resolution?: string;
+  video_codec?: string;
+  hdr_format?: string;
+  available: boolean;
+  authorized_scope?: string;
+  match_method?: string;
+  match_reason?: string;
+  match_confidence?: number;
+}
+
+export interface SearchUpstreamDiagnostic {
+  upstream_id: string;
+  upstream_name: string;
+  upstream_library_id?: string;
+  status: 'ok' | 'empty' | 'timeout' | 'error' | 'skipped_cooldown' | 'pending_background' | string;
+  latency_ms: number;
+  result_count: number;
+  reported_total?: number;
+  error?: string;
+  completed_in_background?: boolean;
+}
+
+export interface SearchDiagnosticItem {
+  virtual_item_id: string;
+  title: string;
+  original_title?: string;
+  item_type: string;
+  production_year?: number;
+  tmdb_id?: string;
+  imdb_id?: string;
+  tvdb_id?: string;
+  relevance_score: number;
+  source_count: number;
+  match_basis: string;
+  sources: SearchSourceRef[];
+}
+
+export interface SearchDiagnosticReport {
+  query: string;
+  normalized_query: string;
+  mode: string;
+  cache_hit: boolean;
+  first_response_ms: number;
+  total_elapsed_ms: number;
+  grace_triggered: boolean;
+  background_pending: boolean;
+  background_completed: boolean;
+  complete: boolean;
+  truncated: boolean;
+  deduplication_enabled: boolean;
+  raw_count: number;
+  deduped_count: number;
+  multi_source_count: number;
+  total_record_count: number;
+  fetch_limit_per_source: number;
+  upstreams: SearchUpstreamDiagnostic[];
+  items: SearchDiagnosticItem[];
+  executed_at: string;
 }
 
 export interface TransportProbeHop {
@@ -514,6 +728,9 @@ export interface AccountSummaryResponse {
   authorized_upstreams: AccountAuthorizedUpstream[];
   devices: Device[];
   active_sessions: SessionView[];
+  oidc_enabled?: boolean;
+  oidc_provider_name?: string;
+  oidc_identity?: UserOIDCIdentity | null;
 }
 
 export type LibraryIndexStatus =

@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import {
+    History,
     KeyRound,
     Link2,
     Loader2,
@@ -12,8 +13,9 @@
   import Modal from '$lib/components/Modal.svelte';
   import StatePanel from '$lib/components/StatePanel.svelte';
   import StatusBadge from '$lib/components/StatusBadge.svelte';
+  import WatchHistoryPanel from '$lib/components/WatchHistoryPanel.svelte';
   import { api } from '$lib/api';
-  import { formatAuthMode } from '$lib/format';
+  import { formatAuthMode, formatRelativeTime } from '$lib/format';
   import { i18n } from '$lib/i18n/index.svelte';
   import { toast } from '$lib/stores/toast.svelte';
   import type {
@@ -21,7 +23,8 @@
     UpstreamListItem,
     User,
     UserListItem,
-    UserRole
+    UserRole,
+    UserStateSummary
   } from '$lib/types';
 
   let loading = $state(true);
@@ -57,10 +60,24 @@
 
   // Revoke tokens inline confirm
   let revokingUserId = $state<string | null>(null);
+  let unbindingOIDCUserId = $state<string | null>(null);
+  let confirmUnbindOIDCUserId = $state<string | null>(null);
+
+  // Watch history modal
+  let historyModalUserId = $state<string | null>(null);
 
   const permUserItem = $derived(
     permModalUserId ? (userItems.find((u) => u.user.id === permModalUserId) ?? null) : null
   );
+  const historyUserItem = $derived(
+    historyModalUserId ? (userItems.find((u) => u.user.id === historyModalUserId) ?? null) : null
+  );
+
+  function handleUserSummaryUpdate(uid: string, summary: UserStateSummary) {
+    userItems = userItems.map((row) =>
+      row.user.id === uid ? { ...row, state_summary: summary } : row
+    );
+  }
 
   const selectedUpstreamAccounts = $derived.by(() => {
     const up = upstreams.find((u) => u.upstream.id === permUpstreamId);
@@ -240,6 +257,29 @@
       revokingUserId = null;
     }
   }
+
+  async function handleAdminUnbindOIDC(u: User) {
+    if (confirmUnbindOIDCUserId !== u.id) {
+      confirmUnbindOIDCUserId = u.id;
+      return;
+    }
+    unbindingOIDCUserId = u.id;
+    try {
+      const res = await api.adminUnbindUserOIDC(u.id);
+      confirmUnbindOIDCUserId = null;
+      toast.success(
+        i18n.t('users.oidcToastUnbound', {
+          username: u.username,
+          revoked: res.revoked_tokens
+        })
+      );
+      await loadData(true);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : i18n.t('users.oidcErrUnbind'));
+    } finally {
+      unbindingOIDCUserId = null;
+    }
+  }
 </script>
 
 <div class="space-y-5">
@@ -306,6 +346,7 @@
               <th class="px-4 py-2.5">{i18n.t('users.colRoleMode')}</th>
               <th class="px-4 py-2.5">{i18n.t('users.colStatus')}</th>
               <th class="px-4 py-2.5">{i18n.t('users.colQuotas')}</th>
+              <th class="px-4 py-2.5">{i18n.t('users.colState')}</th>
               <th class="px-4 py-2.5">{i18n.t('users.colBindings')}</th>
               <th class="px-4 py-2.5 text-right">{i18n.t('users.colActions')}</th>
             </tr>
@@ -330,13 +371,46 @@
                   </div>
                 </td>
                 <td class="px-4 py-3">
-                  <StatusBadge status={row.user.enabled ? 'enabled' : 'disabled'} />
+                  <div class="flex flex-wrap items-center gap-1.5">
+                    <StatusBadge status={row.user.enabled ? 'enabled' : 'disabled'} />
+                    {#if row.oidc_identity}
+                      <span
+                        class="inline-flex items-center gap-1 rounded-full border border-sky-500/25 bg-sky-500/10 px-2 py-0.5 text-[10px] font-medium text-sky-700 dark:text-sky-300"
+                        title="{row.oidc_identity.issuer} · {row.oidc_identity.display_email || row.oidc_identity.preferred_username || row.oidc_identity.subject}"
+                      >
+                        {i18n.t('users.oidcLinked')}
+                      </span>
+                    {/if}
+                  </div>
                 </td>
                 <td class="tnum px-4 py-3 font-mono text-[11px] text-zinc-700 dark:text-zinc-300">
                   <div>{i18n.t('users.quotaSessions', { count: row.user.max_concurrent_sessions })}</div>
                   <div class="text-zinc-500 dark:text-zinc-400">
                     {i18n.t('users.quotaDevices', { count: row.user.max_devices })}
                   </div>
+                </td>
+                <td class="tnum px-4 py-3 text-[11px] text-zinc-700 dark:text-zinc-300">
+                  {#if row.state_summary}
+                    <div>
+                      {i18n.t('users.stateCounts', {
+                        history: row.state_summary.history_count,
+                        played: row.state_summary.played_count,
+                        resume: row.state_summary.resume_count,
+                        favorites: row.state_summary.favorites_count
+                      })}
+                    </div>
+                    <div class="text-zinc-500 dark:text-zinc-400">
+                      {#if row.state_summary.last_played_at}
+                        {i18n.t('users.stateLastPlayed', {
+                          time: formatRelativeTime(row.state_summary.last_played_at)
+                        })}
+                      {:else}
+                        {i18n.t('users.stateNeverPlayed')}
+                      {/if}
+                    </div>
+                  {:else}
+                    <span class="text-zinc-400 dark:text-zinc-500">—</span>
+                  {/if}
                 </td>
                 <td class="px-4 py-3">
                   {#if !row.permissions || row.permissions.length === 0}
@@ -363,6 +437,14 @@
                     <button
                       type="button"
                       class="btn-secondary px-2 py-1 text-xs"
+                      onclick={() => (historyModalUserId = row.user.id)}
+                    >
+                      <History class="h-3.5 w-3.5" />
+                      <span>{i18n.t('users.watchHistory')}</span>
+                    </button>
+                    <button
+                      type="button"
+                      class="btn-secondary px-2 py-1 text-xs"
                       onclick={() => openPermissions(row.user.id)}
                     >
                       <Link2 class="h-3.5 w-3.5" />
@@ -376,6 +458,20 @@
                       <Pencil class="h-3.5 w-3.5" />
                       <span>{i18n.t('common.edit')}</span>
                     </button>
+                    {#if row.oidc_identity}
+                      <button
+                        type="button"
+                        class="btn-secondary px-2 py-1 text-xs"
+                        disabled={unbindingOIDCUserId === row.user.id}
+                        onclick={() => handleAdminUnbindOIDC(row.user)}
+                      >
+                        <span>
+                          {confirmUnbindOIDCUserId === row.user.id
+                            ? i18n.t('users.oidcUnbindConfirm')
+                            : i18n.t('users.oidcUnbindBtn')}
+                        </span>
+                      </button>
+                    {/if}
                     <button
                       type="button"
                       class="btn-danger px-2 py-1 text-xs"
@@ -666,5 +762,24 @@
         {/if}
       </form>
     </div>
+  {/if}
+</Modal>
+
+<!-- Watch History & Favorites Modal -->
+<Modal
+  open={historyUserItem !== null}
+  title={historyUserItem
+    ? i18n.t('users.watchHistoryModalTitle', { username: historyUserItem.user.username })
+    : i18n.t('users.watchHistory')}
+  subtitle={i18n.t('users.watchHistoryModalSubtitle')}
+  maxWidth="max-w-4xl"
+  onClose={() => (historyModalUserId = null)}
+>
+  {#if historyUserItem}
+    <WatchHistoryPanel
+      mode="admin"
+      userId={historyUserItem.user.id}
+      onSummaryChange={(sum) => handleUserSummaryUpdate(historyUserItem.user.id, sum)}
+    />
   {/if}
 </Modal>

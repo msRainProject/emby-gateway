@@ -797,3 +797,895 @@ func TestProbeUpstreamControlledRangeAndNoCrossOriginHeaderLeak(t *testing.T) {
 		}
 	})
 }
+
+func TestProbeUpstreamHonest302Classification(t *testing.T) {
+	store := setupTransportTestStore(t)
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	upClient := upstream.NewClient(logger)
+	t.Cleanup(upClient.Close)
+	payload := bytes.Repeat([]byte("M"), 65536)
+	token := "SECRET_LONG_TERM_TOKEN_998877"
+
+	newMgr := func() *transport.Manager {
+		mgr := transport.NewManager(store, upClient, config.Default().Transport, nil, logger)
+		mgr.SetAllowPrivateRedirectTargetsForTest(true)
+		return mgr
+	}
+	serve206 := func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "video/x-matroska")
+		w.Header().Set("Accept-Ranges", "bytes")
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes 0-65535/%d", len(payload)))
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write(payload)
+	}
+
+	t.Run("unsafe DirectStreamUrl is skipped in favor of origin 302 to signed CDN", func(t *testing.T) {
+		unsafeHits := atomic.Int32{}
+		unsafeCDN := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			unsafeHits.Add(1)
+			serve206(w, r)
+		}))
+		t.Cleanup(unsafeCDN.Close)
+
+		safeCDN := httptest.NewServer(http.HandlerFunc(serve206))
+		t.Cleanup(safeCDN.Close)
+
+		embySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			path := strings.TrimPrefix(r.URL.Path, "/emby")
+			switch {
+			case path == "/System/Info":
+				_ = json.NewEncoder(w).Encode(map[string]any{"Id": "srv-skip"})
+			case strings.Contains(path, "/PlaybackInfo"):
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"PlaySessionId": "ps-skip",
+					"MediaSources": []map[string]any{{
+						"Id":              "ms-skip",
+						"Container":       "mkv",
+						"DirectStreamUrl": unsafeCDN.URL + "/leak.mkv?api_key=" + token,
+					}},
+				})
+			case path == "/Videos/item-skip/stream.mkv":
+				w.Header().Set("Location", safeCDN.URL+"/ok.mkv?sign=ephemeral_sig&expires=1999999999")
+				w.WriteHeader(http.StatusFound)
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		t.Cleanup(embySrv.Close)
+
+		up := newTestUpstream(store, t, embySrv.URL)
+		report, _, err := newMgr().ProbeUpstream(context.Background(), testCallContext(up), transport.ProbeOptions{
+			ItemID:        "item-skip",
+			PersistResult: false,
+		})
+		if err != nil {
+			t.Fatalf("ProbeUpstream: %v", err)
+		}
+		if unsafeHits.Load() != 0 {
+			t.Fatalf("unsafe DirectStreamUrl was fetched %d times; it must be skipped", unsafeHits.Load())
+		}
+		if report.Status != transport.StatusSupported || !report.HasCDNRedirect || !report.ServerRedirectReady {
+			t.Fatalf("expected supported CDN 302 after skipping leaked DirectStreamUrl, got %+v", report)
+		}
+	})
+
+	t.Run("credentialed CDN hop followed internally to later signed URL", func(t *testing.T) {
+		signedCDN := httptest.NewServer(http.HandlerFunc(serve206))
+		t.Cleanup(signedCDN.Close)
+
+		tokenCDN := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Location", signedCDN.URL+"/edge.mkv?sign=ok&expires=1999999999")
+			w.WriteHeader(http.StatusFound)
+		}))
+		t.Cleanup(tokenCDN.Close)
+
+		embySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			path := strings.TrimPrefix(r.URL.Path, "/emby")
+			switch {
+			case path == "/System/Info":
+				_ = json.NewEncoder(w).Encode(map[string]any{"Id": "srv-follow"})
+			case strings.Contains(path, "/PlaybackInfo"):
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"MediaSources": []map[string]any{{"Id": "ms-f", "Container": "mkv"}},
+				})
+			default:
+				w.Header().Set("Location", tokenCDN.URL+"/gate.mkv?api_key="+token)
+				w.WriteHeader(http.StatusFound)
+			}
+		}))
+		t.Cleanup(embySrv.Close)
+
+		up := newTestUpstream(store, t, embySrv.URL)
+		report, _, err := newMgr().ProbeUpstream(context.Background(), testCallContext(up), transport.ProbeOptions{
+			ItemID:        "item-follow",
+			PersistResult: false,
+		})
+		if err != nil {
+			t.Fatalf("ProbeUpstream: %v", err)
+		}
+		if report.Status != transport.StatusSupported || !report.ServerRedirectReady || report.FallbackReason != "" {
+			t.Fatalf("expected supported after following credentialed hop, got %+v", report)
+		}
+	})
+
+	t.Run("credentialed CDN 206 is blocked 302 not origin-direct", func(t *testing.T) {
+		cdn := httptest.NewServer(http.HandlerFunc(serve206))
+		t.Cleanup(cdn.Close)
+
+		embySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			path := strings.TrimPrefix(r.URL.Path, "/emby")
+			switch {
+			case path == "/System/Info":
+				_ = json.NewEncoder(w).Encode(map[string]any{"Id": "srv-block"})
+			case strings.Contains(path, "/PlaybackInfo"):
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"MediaSources": []map[string]any{{"Id": "ms-b", "Container": "mkv"}},
+				})
+			default:
+				w.Header().Set("Location", cdn.URL+"/v.mkv?api_key="+token)
+				w.WriteHeader(http.StatusFound)
+			}
+		}))
+		t.Cleanup(embySrv.Close)
+
+		up := newTestUpstream(store, t, embySrv.URL)
+		report, _, err := newMgr().ProbeUpstream(context.Background(), testCallContext(up), transport.ProbeOptions{
+			ItemID:        "item-block",
+			PersistResult: false,
+		})
+		if err != nil {
+			t.Fatalf("ProbeUpstream: %v", err)
+		}
+		if report.Status != transport.StatusUnsupported || !report.HasCDNRedirect || !report.ContainsLongTermCred {
+			t.Fatalf("expected blocked 302 (cdn+cred), got %+v", report)
+		}
+		if strings.Contains(report.FallbackReason, "from origin") {
+			t.Fatalf("must not mislabel credentialed CDN 206 as origin-direct: %q", report.FallbackReason)
+		}
+	})
+
+	t.Run("skips newest empty MediaSources then probes a random playable item", func(t *testing.T) {
+		safeCDN := httptest.NewServer(http.HandlerFunc(serve206))
+		t.Cleanup(safeCDN.Close)
+
+		embySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			path := strings.TrimPrefix(r.URL.Path, "/emby")
+			switch {
+			case path == "/System/Info":
+				_ = json.NewEncoder(w).Encode(map[string]any{"Id": "srv-empty"})
+			case strings.HasSuffix(path, "/Items"):
+				if r.URL.Query().Get("SortBy") == "Random" {
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"Items": []map[string]any{{"Id": "item-ok", "Name": "Playable"}},
+					})
+					return
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"Items": []map[string]any{{"Id": "item-8k", "Name": "Complot 8K"}},
+				})
+			case strings.Contains(path, "/Items/item-8k/PlaybackInfo"):
+				_ = json.NewEncoder(w).Encode(map[string]any{"MediaSources": []any{}})
+			case strings.Contains(path, "/Items/item-ok/PlaybackInfo"):
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"MediaSources": []map[string]any{{"Id": "ms-ok", "Container": "mkv"}},
+				})
+			case path == "/Videos/item-ok/stream.mkv":
+				w.Header().Set("Location", safeCDN.URL+"/ok.mkv?sign=ok&expires=1999999999")
+				w.WriteHeader(http.StatusFound)
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		t.Cleanup(embySrv.Close)
+
+		up := newTestUpstream(store, t, embySrv.URL)
+		report, _, err := newMgr().ProbeUpstream(context.Background(), testCallContext(up), transport.ProbeOptions{
+			PersistResult: false,
+		})
+		if err != nil {
+			t.Fatalf("ProbeUpstream: %v", err)
+		}
+		if report.Status != transport.StatusSupported || report.TestedItemID != "item-ok" {
+			t.Fatalf("expected playable random item after empty newest, got %+v", report)
+		}
+	})
+}
+
+func TestResolveStreamFollowsCredentialedHopToSafeSignedURL(t *testing.T) {
+	store := setupTransportTestStore(t)
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	upClient := upstream.NewClient(logger)
+	t.Cleanup(upClient.Close)
+
+	token := "SECRET_LONG_TERM_TOKEN_998877"
+	signedCDN := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Fatalf("player URL must not be fetched by ResolveStream, got %s", r.URL.Path)
+	}))
+	t.Cleanup(signedCDN.Close)
+
+	tokenCDN := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Location", signedCDN.URL+"/edge.mkv?sign=ok&expires=1999999999")
+		w.WriteHeader(http.StatusFound)
+	}))
+	t.Cleanup(tokenCDN.Close)
+
+	embySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Location", tokenCDN.URL+"/gate.mkv?api_key="+token)
+		w.WriteHeader(http.StatusFound)
+	}))
+	t.Cleanup(embySrv.Close)
+
+	up := newTestUpstream(store, t, embySrv.URL)
+	mgr := transport.NewManager(store, upClient, config.Default().Transport, nil, logger)
+	mgr.SetAllowPrivateRedirectTargetsForTest(true)
+
+	dec, err := mgr.ResolveStream(context.Background(), transport.ResolveStreamRequest{
+		Session:     &storage.PlaybackSession{UpstreamID: up.ID, UpstreamItemID: "42"},
+		CallContext: testCallContext(up),
+		Method:      http.MethodGet,
+		Container:   "mkv",
+	})
+	if err != nil {
+		t.Fatalf("ResolveStream: %v", err)
+	}
+	if dec.Mode != transport.ModeCDNRedirect {
+		t.Fatalf("expected cdn_redirect after following credentialed hop, got %+v", dec)
+	}
+	if !strings.Contains(dec.RedirectURL, "sign=ok") || strings.Contains(dec.RedirectURL, token) {
+		t.Fatalf("expected signed URL without token, got %q", dec.RedactedURL)
+	}
+}
+
+func TestInspectRedirectURLNamesAPIKeyQuery(t *testing.T) {
+	token := "SECRET_LONG_TERM_TOKEN_998877"
+	origin, err := url.Parse("https://uhd.example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	target, err := url.Parse("https://v1-vod2.uhdnow.com/file.mkv?api_key=" + token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := transport.InspectRedirectURL(origin, target, false, token, "", nil, false)
+	if a.Safe || !a.ContainsLongTermCred {
+		t.Fatalf("expected blocked credentialed CDN 302, got %+v", a)
+	}
+	if !strings.Contains(a.Reason, "api_key") {
+		t.Fatalf("reason should name api_key, got %q", a.Reason)
+	}
+}
+
+func TestAllowTokenRedirectOptInAndStrictBoundaries(t *testing.T) {
+	const (
+		token = "PERSONAL_ACCESS_TOKEN_123456"
+		pass  = "SUPER_SECRET_PASSWORD_999"
+	)
+	origin, _ := url.Parse("https://origin.example.com")
+
+	// 1. Opt-in gate: strictly false when AllowTokenRedirect=false, enabled when AllowTokenRedirect=true.
+	if !transport.CanAllowTokenRedirect(storage.Upstream{AllowTokenRedirect: true}, storage.UpstreamAccount{AuthMode: "user_binding"}) {
+		t.Fatalf("expected CanAllowTokenRedirect=true for user_binding")
+	}
+	if !transport.CanAllowTokenRedirect(storage.Upstream{AllowTokenRedirect: true}, storage.UpstreamAccount{AuthMode: "personal"}) {
+		t.Fatalf("expected CanAllowTokenRedirect=true for personal")
+	}
+	if !transport.CanAllowTokenRedirect(storage.Upstream{AllowTokenRedirect: true}, storage.UpstreamAccount{AuthMode: "authorized_shared"}) {
+		t.Fatalf("expected CanAllowTokenRedirect=true for authorized_shared when explicitly opted in")
+	}
+	if transport.CanAllowTokenRedirect(storage.Upstream{AllowTokenRedirect: false}, storage.UpstreamAccount{AuthMode: "personal"}) {
+		t.Fatalf("CanAllowTokenRedirect MUST be false when opt-in flag is disabled")
+	}
+	if transport.CanAllowTokenRedirect(storage.Upstream{AllowTokenRedirect: false}, storage.UpstreamAccount{AuthMode: "authorized_shared"}) {
+		t.Fatalf("CanAllowTokenRedirect MUST be false by default for authorized_shared")
+	}
+
+	// 2. Opt-in allows HTTPS CDN 302 with api_key/AccessToken while keeping ContainsLongTermCred=true for redaction.
+	cdnTokenURL, _ := url.Parse("https://cdn.example.net/stream.mkv?api_key=" + token)
+	allowed := transport.InspectRedirectURLWithOptions(origin, cdnTokenURL, false, token, pass, nil, false, true)
+	if !allowed.Safe || !allowed.IsCDNRedirect || !allowed.ContainsLongTermCred {
+		t.Fatalf("expected opt-in token CDN redirect to be safe and flagged for redaction, got %+v", allowed)
+	}
+
+	// 3. Passwords, userinfo, HTTPS downgrade, and login redirects MUST remain strictly blocked even with opt-in!
+	forbiddenCases := []struct {
+		name string
+		raw  string
+	}{
+		{"password_value", "https://cdn.example.net/stream.mkv?k=" + pass},
+		{"password_key", "https://cdn.example.net/stream.mkv?password=abc"},
+		{"secret_key", "https://cdn.example.net/stream.mkv?client_secret=abc"},
+		{"userinfo", "https://user:pass@cdn.example.net/stream.mkv?api_key=" + token},
+		{"https_downgrade", "http://cdn.example.net/stream.mkv?api_key=" + token},
+		{"login_redirect", "https://cdn.example.net/web/login.html?api_key=" + token},
+	}
+	for _, tc := range forbiddenCases {
+		u, err := url.Parse(tc.raw)
+		if err != nil {
+			t.Fatalf("%s parse: %v", tc.name, err)
+		}
+		res := transport.InspectRedirectURLWithOptions(origin, u, false, token, pass, nil, false, true)
+		if res.Safe {
+			t.Fatalf("%s MUST remain blocked even with allowTokenRedirect=true: %+v", tc.name, res)
+		}
+	}
+
+	// 4. End-to-end ResolveStream: personal/user_binding with AllowTokenRedirect=true issues 302 with redacted logs;
+	//    authorized_shared with AllowTokenRedirect=true MUST stay on Proxy Pass!
+	store := setupTransportTestStore(t)
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	upClient := upstream.NewClient(logger)
+	t.Cleanup(upClient.Close)
+
+	cdnSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "video/x-matroska")
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write([]byte("VIDEO"))
+	}))
+	t.Cleanup(cdnSrv.Close)
+
+	embySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Location", cdnSrv.URL+"/file.mkv?api_key="+token)
+		w.WriteHeader(http.StatusFound)
+	}))
+	t.Cleanup(embySrv.Close)
+
+	up := newTestUpstream(store, t, embySrv.URL)
+	up.AllowDirectRedirect = true
+	up.AllowTokenRedirect = true
+	mgr := transport.NewManager(store, upClient, config.Default().Transport, nil, logger)
+	mgr.SetAllowPrivateRedirectTargetsForTest(true)
+
+	ccPersonal := testCallContext(up)
+	ccPersonal.AccessToken = token
+	ccPersonal.Account.AuthMode = "user_binding"
+	decPersonal, err := mgr.ResolveStream(context.Background(), transport.ResolveStreamRequest{
+		Session:     &storage.PlaybackSession{ID: "ps-personal", UpstreamItemID: "item-1", StreamContainer: "mkv"},
+		CallContext: ccPersonal,
+		Method:      http.MethodGet,
+	})
+	if err != nil {
+		t.Fatalf("ResolveStream personal: %v", err)
+	}
+	if decPersonal.Mode != transport.ModeCDNRedirect {
+		t.Fatalf("expected cdn_redirect for personal opt-in, got %+v", decPersonal)
+	}
+	if strings.Contains(decPersonal.RedactedURL, token) {
+		t.Fatalf("RedactedURL leaked raw token: %q", decPersonal.RedactedURL)
+	}
+
+	ccShared := ccPersonal
+	ccShared.Account.AuthMode = "authorized_shared"
+	decShared, err := mgr.ResolveStream(context.Background(), transport.ResolveStreamRequest{
+		Session:     &storage.PlaybackSession{ID: "ps-shared", UpstreamItemID: "item-1", StreamContainer: "mkv"},
+		CallContext: ccShared,
+		Method:      http.MethodGet,
+	})
+	if err != nil {
+		t.Fatalf("ResolveStream shared: %v", err)
+	}
+	if decShared.Mode != transport.ModeCDNRedirect {
+		t.Fatalf("expected cdn_redirect for authorized_shared when explicitly opted in, got %+v", decShared)
+	}
+	if strings.Contains(decShared.RedactedURL, token) {
+		t.Fatalf("RedactedURL leaked raw token: %q", decShared.RedactedURL)
+	}
+
+	// Default disabled (AllowTokenRedirect=false) MUST still fall back to proxy pass!
+	ccDisabled := ccPersonal
+	ccDisabled.Upstream.AllowTokenRedirect = false
+	decDisabled, err := mgr.ResolveStream(context.Background(), transport.ResolveStreamRequest{
+		Session:     &storage.PlaybackSession{ID: "ps-disabled", UpstreamItemID: "item-1", StreamContainer: "mkv"},
+		CallContext: ccDisabled,
+		Method:      http.MethodGet,
+	})
+	if err != nil {
+		t.Fatalf("ResolveStream disabled: %v", err)
+	}
+	if decDisabled.OpenResponse != nil {
+		_ = decDisabled.OpenResponse.Body.Close()
+	}
+	if decDisabled.Mode != transport.ModeProxy {
+		t.Fatalf("expected proxy pass fallback when AllowTokenRedirect=false, got %+v", decDisabled)
+	}
+}
+
+func TestOriginDirectTokenRedirectProbeAndResolve(t *testing.T) {
+	const token = "CHILLED_ORIGIN_TOKEN_778899"
+	store := setupTransportTestStore(t)
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	upClient := upstream.NewClient(logger)
+	t.Cleanup(upClient.Close)
+	payload := bytes.Repeat([]byte("V"), 65536)
+
+	// Origin returns 206 directly (no 302), requires X-Emby-Token header OR api_key query param.
+	originSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		path := strings.TrimPrefix(r.URL.Path, "/emby")
+		switch {
+		case path == "/System/Info":
+			_ = json.NewEncoder(w).Encode(map[string]any{"Id": "orig-1", "Version": "4.8.10"})
+		case strings.HasSuffix(path, "/Items"):
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"Items": []map[string]any{{"Id": "item-cm", "Name": "Origin 206 Film", "RunTimeTicks": 1e9}},
+			})
+		case strings.Contains(path, "/PlaybackInfo"):
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"MediaSources": []map[string]any{{"Id": "ms-cm", "Container": "mkv"}},
+			})
+		case strings.Contains(path, "/stream"):
+			if r.Header.Get("X-Emby-Token") != token && r.URL.Query().Get("api_key") != token {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			w.Header().Set("Content-Type", "video/x-matroska")
+			w.Header().Set("Accept-Ranges", "bytes")
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes 0-65535/%d", len(payload)))
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write(payload)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(originSrv.Close)
+
+	up := newTestUpstream(store, t, originSrv.URL)
+	up.AllowDirectRedirect = true
+	mgr := transport.NewManager(store, upClient, config.Default().Transport, nil, logger)
+	mgr.SetAllowPrivateRedirectTargetsForTest(true)
+
+	// 1. Default (AllowTokenRedirect=false): probe gets 401 -> unsupported/proxy.
+	ccOff := testCallContext(up)
+	ccOff.AccessToken = token
+	ccOff.Account.AuthMode = "authorized_shared"
+	repOff, _, err := mgr.ProbeUpstream(context.Background(), ccOff, transport.ProbeOptions{PersistResult: false})
+	if err != nil {
+		t.Fatalf("ProbeUpstream(off): %v", err)
+	}
+	if repOff.Status != transport.StatusUnsupported || repOff.RecommendedMode != transport.PolicyProxy {
+		t.Fatalf("expected unsupported/proxy when AllowTokenRedirect=false, got %+v", repOff)
+	}
+
+	// 2. Opt-in (AllowTokenRedirect=true): probe verifies headerless ?api_key=<token> Range -> 206 -> supported/auto!
+	up.AllowTokenRedirect = true
+	ccOn := ccOff
+	ccOn.Upstream = up
+	repOn, _, err := mgr.ProbeUpstream(context.Background(), ccOn, transport.ProbeOptions{PersistResult: false})
+	if err != nil {
+		t.Fatalf("ProbeUpstream(on): %v", err)
+	}
+	if repOn.Status != transport.StatusSupported || repOn.RecommendedMode != transport.PolicyAuto || !repOn.ServerRedirectReady {
+		t.Fatalf("expected supported/auto when AllowTokenRedirect=true, got %+v", repOn)
+	}
+
+	// 3. Runtime ResolveStream returns ModeDirect with api_key and redacted logs!
+	dec, err := mgr.ResolveStream(context.Background(), transport.ResolveStreamRequest{
+		Session:     &storage.PlaybackSession{ID: "ps-cm", UpstreamItemID: "item-cm", StreamContainer: "mkv"},
+		CallContext: ccOn,
+		Method:      http.MethodGet,
+	})
+	if err != nil {
+		t.Fatalf("ResolveStream(on): %v", err)
+	}
+	if dec.Mode != transport.ModeDirect || !strings.Contains(dec.RedirectURL, "api_key="+token) {
+		t.Fatalf("expected ModeDirect with api_key, got %+v", dec)
+	}
+	if strings.Contains(dec.RedactedURL, token) {
+		t.Fatalf("RedactedURL leaked raw token: %q", dec.RedactedURL)
+	}
+}
+
+func TestProbeUpstreamContinuesWhenSystemInfo500(t *testing.T) {
+	store := setupTransportTestStore(t)
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	upClient := upstream.NewClient(logger)
+	t.Cleanup(upClient.Close)
+	payload := bytes.Repeat([]byte("M"), 65536)
+
+	safeCDN := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "video/x-matroska")
+		w.Header().Set("Accept-Ranges", "bytes")
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes 0-65535/%d", len(payload)))
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write(payload)
+	}))
+	t.Cleanup(safeCDN.Close)
+
+	embySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		path := strings.TrimPrefix(r.URL.Path, "/emby")
+		switch {
+		case path == "/System/Info":
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte("oops"))
+		case strings.HasSuffix(path, "/Items"):
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"Items": []map[string]any{{"Id": "item-ok", "Name": "Playable", "RunTimeTicks": 1e9}},
+			})
+		case strings.Contains(path, "/PlaybackInfo"):
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"MediaSources": []map[string]any{{"Id": "ms-ok", "Container": "mkv"}},
+			})
+		case strings.Contains(path, "/stream"):
+			w.Header().Set("Location", safeCDN.URL+"/ok.mkv?sign=ok&expires=1999999999")
+			w.WriteHeader(http.StatusFound)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(embySrv.Close)
+
+	up := newTestUpstream(store, t, embySrv.URL)
+	mgr := transport.NewManager(store, upClient, config.Default().Transport, nil, logger)
+	mgr.SetAllowPrivateRedirectTargetsForTest(true)
+	report, _, err := mgr.ProbeUpstream(context.Background(), testCallContext(up), transport.ProbeOptions{
+		PersistResult: false,
+	})
+	if err != nil {
+		t.Fatalf("ProbeUpstream: %v", err)
+	}
+	if report.Status != transport.StatusSupported || !report.ServerRedirectReady {
+		t.Fatalf("System/Info 500 must not abort a working 302 probe, got %+v", report)
+	}
+}
+
+func TestToPlaybackDecision(t *testing.T) {
+	t.Run("direct includes target URL", func(t *testing.T) {
+		const targetURL = "http://127.0.0.1:8096/Videos/42/stream.mkv"
+		got := (&transport.StreamDecision{
+			Mode:        transport.ModeDirect,
+			RedirectURL: targetURL,
+			Reason:      "origin supports unauthenticated range requests",
+		}).ToPlaybackDecision(nil)
+		if got.Mode != "direct" || got.TargetURL != targetURL {
+			t.Fatalf("expected direct playback decision with target URL, got %+v", got)
+		}
+	})
+
+	t.Run("proxy is relay without target URL", func(t *testing.T) {
+		got := (&transport.StreamDecision{
+			Mode:        transport.ModeProxy,
+			RedirectURL: "http://127.0.0.1:8096/Videos/42/stream.mkv",
+			Reason:      "origin requires credentials",
+		}).ToPlaybackDecision(nil)
+		if got.Mode != "relay" || got.TargetURL != "" {
+			t.Fatalf("expected relay playback decision with empty target URL, got %+v", got)
+		}
+	})
+}
+
+func TestTokenRedirectAuthHeaderClashAutoFallbackAndHonestProbe(t *testing.T) {
+	const (
+		upToken    = "UPSTREAM_REAL_TOKEN_998877"
+		relayToken = "RELAY_LOCAL_SECRET_TOKEN_DO_NOT_LEAK"
+	)
+	store := setupTransportTestStore(t)
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	upClient := upstream.NewClient(logger)
+	t.Cleanup(upClient.Close)
+	payload := bytes.Repeat([]byte("M"), 65536)
+
+	t.Run("origin-direct rejecting forwarded X-Emby-Token and disallowed UA", func(t *testing.T) {
+		var compatProbeHits atomic.Int32
+		var leakedRelayToken atomic.Bool
+		originSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			path := strings.TrimPrefix(r.URL.Path, "/emby")
+			if strings.Contains(r.Header.Get("X-Emby-Token"), relayToken) ||
+				strings.Contains(r.Header.Get("X-Emby-Authorization"), relayToken) {
+				leakedRelayToken.Store(true)
+			}
+			switch {
+			case path == "/System/Info":
+				_ = json.NewEncoder(w).Encode(map[string]any{"Id": "orig-hdr", "Version": "4.8.10"})
+			case strings.HasSuffix(path, "/Items"):
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"Items": []map[string]any{{"Id": "item-hdr", "Name": "HeaderClashFilm", "RunTimeTicks": 1e9}},
+				})
+			case strings.Contains(path, "/PlaybackInfo"):
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"MediaSources": []map[string]any{{"Id": "ms-hdr", "Container": "mkv"}},
+				})
+			case strings.Contains(path, "/stream"):
+				if strings.Contains(strings.ToLower(r.UserAgent()), "lavf") {
+					w.WriteHeader(http.StatusForbidden)
+					_, _ = w.Write([]byte("client not allowed"))
+					return
+				}
+				// Real Emby / ChilledMelon precedence: X-Emby-Token header overrides ?api_key=
+				hdrTok := strings.TrimSpace(r.Header.Get("X-Emby-Token"))
+				if hdrTok != "" {
+					if hdrTok != upToken {
+						compatProbeHits.Add(1)
+						w.WriteHeader(http.StatusUnauthorized)
+						_, _ = w.Write([]byte("Access token is invalid or expired."))
+						return
+					}
+				} else if r.URL.Query().Get("api_key") != upToken {
+					w.WriteHeader(http.StatusUnauthorized)
+					return
+				}
+				w.Header().Set("Content-Type", "video/x-matroska")
+				w.Header().Set("Accept-Ranges", "bytes")
+				w.Header().Set("Content-Range", fmt.Sprintf("bytes 0-65535/%d", len(payload)))
+				w.WriteHeader(http.StatusPartialContent)
+				_, _ = w.Write(payload)
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		t.Cleanup(originSrv.Close)
+
+		up := newTestUpstream(store, t, originSrv.URL)
+		up.AllowDirectRedirect = true
+		up.AllowTokenRedirect = true
+		mgr := transport.NewManager(store, upClient, config.Default().Transport, nil, logger)
+		mgr.SetAllowPrivateRedirectTargetsForTest(true)
+
+		cc := testCallContext(up)
+		cc.AccessToken = upToken
+
+		// 1. ProbeUpstream must honestly downgrade to StatusConditional when forwarded X-Emby-Token fails.
+		rep, _, err := mgr.ProbeUpstream(context.Background(), cc, transport.ProbeOptions{PersistResult: false})
+		if err != nil {
+			t.Fatalf("ProbeUpstream: %v", err)
+		}
+		if rep.Status != transport.StatusConditional || rep.RecommendedMode != transport.PolicyAuto || !rep.ServerRedirectReady {
+			t.Fatalf("expected conditional/auto/server_ready=true, got %+v", rep)
+		}
+		if !strings.Contains(rep.FallbackReason, "X-Emby-Token") {
+			t.Fatalf("expected FallbackReason to name X-Emby-Token, got %q", rep.FallbackReason)
+		}
+
+		// 2. Query-only client (no auth headers, allowed UA) gets 302 ModeDirect in BOTH auto and redirect modes!
+		for _, mode := range []string{transport.PolicyAuto, transport.PolicyRedirect} {
+			ccMode := cc
+			ccMode.Upstream.TransportMode = mode
+			dec, err := mgr.ResolveStream(context.Background(), transport.ResolveStreamRequest{
+				Session:       &storage.PlaybackSession{ID: "ps-q", UpstreamID: up.ID, UpstreamItemID: "item-hdr", StreamContainer: "mkv"},
+				CallContext:   ccMode,
+				Method:        http.MethodGet,
+				Container:     "mkv",
+				ClientHeaders: http.Header{"User-Agent": {"SenPlayer/6.2.3"}, "Range": {"bytes=0-65535"}},
+			})
+			if err != nil {
+				t.Fatalf("ResolveStream(%s, query-only): %v", mode, err)
+			}
+			if dec.Mode != transport.ModeDirect || dec.RedirectStatusCode != http.StatusFound || !strings.Contains(dec.RedirectURL, "api_key="+upToken) {
+				t.Fatalf("expected ModeDirect 302 for %s query-only client, got %+v", mode, dec)
+			}
+		}
+
+		// 3. Header-auth client (X-Emby-Token) in Smart Auto seamlessly falls back to Proxy Pass reusing OpenResponse,
+		//    never leaks the user's real Relay token, and caches the conflict for subsequent seeks!
+		compatProbeHits.Store(0)
+		for attempt := 1; attempt <= 2; attempt++ {
+			dec, err := mgr.ResolveStream(context.Background(), transport.ResolveStreamRequest{
+				Session:     &storage.PlaybackSession{ID: "ps-hdr", UpstreamID: up.ID, UpstreamItemID: "item-hdr", StreamContainer: "mkv"},
+				CallContext: cc,
+				Method:      http.MethodGet,
+				Container:   "mkv",
+				ClientHeaders: http.Header{
+					"User-Agent":   {"SenPlayer/6.2.3"},
+					"Range":        {"bytes=0-65535"},
+					"X-Emby-Token": {relayToken},
+				},
+			})
+			if err != nil {
+				t.Fatalf("ResolveStream(auto, header-auth, attempt=%d): %v", attempt, err)
+			}
+			if dec.Mode != transport.ModeProxy || dec.OpenResponse == nil {
+				t.Fatalf("attempt %d: expected ModeProxy with OpenResponse, got %+v", attempt, dec)
+			}
+			_ = dec.OpenResponse.Body.Close()
+			if !strings.Contains(dec.FallbackReason, "X-Emby-Token") {
+				t.Fatalf("attempt %d: expected FallbackReason mentioning X-Emby-Token, got %q", attempt, dec.FallbackReason)
+			}
+		}
+		if leakedRelayToken.Load() {
+			t.Fatalf("SECURITY VIOLATION: real Relay local token was forwarded to upstream")
+		}
+		if compatProbeHits.Load() != 1 {
+			t.Fatalf("expected compat cache to avoid re-probing on 2nd seek, got %d compat hits", compatProbeHits.Load())
+		}
+
+		// 4. Header-auth client in explicit PolicyRedirect fails honestly with ErrDirectRedirectUnsupported.
+		ccRedir := cc
+		ccRedir.Upstream.TransportMode = transport.PolicyRedirect
+		_, err = mgr.ResolveStream(context.Background(), transport.ResolveStreamRequest{
+			Session:     &storage.PlaybackSession{ID: "ps-redir-hdr", UpstreamID: up.ID, UpstreamItemID: "item-hdr", StreamContainer: "mkv"},
+			CallContext: ccRedir,
+			Method:      http.MethodGet,
+			Container:   "mkv",
+			ClientHeaders: http.Header{
+				"User-Agent":   {"SenPlayer/6.2.3"},
+				"Range":        {"bytes=0-65535"},
+				"X-Emby-Token": {relayToken},
+			},
+		})
+		if !errors.Is(err, transport.ErrDirectRedirectUnsupported) {
+			t.Fatalf("expected ErrDirectRedirectUnsupported in redirect mode on header clash, got %v", err)
+		}
+
+		// 5. Disallowed player UA (e.g. Lavf on ChilledMelon) falls back to Proxy Pass in Smart Auto.
+		decUA, err := mgr.ResolveStream(context.Background(), transport.ResolveStreamRequest{
+			Session:       &storage.PlaybackSession{ID: "ps-ua", UpstreamID: up.ID, UpstreamItemID: "item-hdr", StreamContainer: "mkv"},
+			CallContext:   cc,
+			Method:        http.MethodGet,
+			Container:     "mkv",
+			ClientHeaders: http.Header{"User-Agent": {"Lavf/60.16.100"}, "Range": {"bytes=0-65535"}},
+		})
+		if err != nil {
+			t.Fatalf("ResolveStream(Lavf UA): %v", err)
+		}
+		if decUA.Mode != transport.ModeProxy || decUA.OpenResponse == nil {
+			t.Fatalf("expected ModeProxy fallback for disallowed Lavf UA, got %+v", decUA)
+		}
+		_ = decUA.OpenResponse.Body.Close()
+	})
+
+	t.Run("tokenized CDN redirect (UHD pattern) and HEAD origin-200 safety", func(t *testing.T) {
+		var cdnProbeHits atomic.Int32
+		var leakedRelayToken atomic.Bool
+		cdnSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			cdnProbeHits.Add(1)
+			if strings.Contains(r.Header.Get("X-Emby-Token"), relayToken) {
+				leakedRelayToken.Store(true)
+			}
+			// UHD VOD checks X-Emby-Token before ?api_key=, but ignores X-Emby-Authorization.
+			if hdr := strings.TrimSpace(r.Header.Get("X-Emby-Token")); hdr != "" && hdr != upToken {
+				w.Header().Set("Content-Type", "application/json; charset=utf-8")
+				w.WriteHeader(http.StatusUnauthorized)
+				_, _ = w.Write([]byte(`{"ok":false,"msg":"invalid or expired token"}`))
+				return
+			}
+			if r.URL.Query().Get("api_key") != upToken {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			w.Header().Set("Content-Type", "video/x-matroska")
+			w.Header().Set("Accept-Ranges", "bytes")
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes 0-65535/%d", len(payload)))
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write(payload[:1024])
+		}))
+		t.Cleanup(cdnSrv.Close)
+
+		embySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			path := strings.TrimPrefix(r.URL.Path, "/emby")
+			switch {
+			case path == "/System/Info":
+				_ = json.NewEncoder(w).Encode(map[string]any{"Id": "uhd-1"})
+			case strings.Contains(path, "/PlaybackInfo"):
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"MediaSources": []map[string]any{{"Id": "ms-uhd", "Container": "mkv"}},
+				})
+			default:
+				if r.Method == http.MethodHead {
+					// UHD answers HEAD with 200 directly on origin instead of 302 to CDN!
+					w.Header().Set("Content-Type", "video/x-matroska")
+					w.Header().Set("Accept-Ranges", "bytes")
+					w.WriteHeader(http.StatusOK)
+					return
+				}
+				w.Header().Set("Location", cdnSrv.URL+"/play/video/abc?api_key="+upToken)
+				w.WriteHeader(http.StatusFound)
+			}
+		}))
+		t.Cleanup(embySrv.Close)
+
+		up := newTestUpstream(store, t, embySrv.URL)
+		up.AllowDirectRedirect = true
+		up.AllowTokenRedirect = true
+		mgr := transport.NewManager(store, upClient, config.Default().Transport, nil, logger)
+		mgr.SetAllowPrivateRedirectTargetsForTest(true)
+		cc := testCallContext(up)
+		cc.AccessToken = upToken
+
+		// ProbeUpstream detects X-Emby-Token 401 -> StatusConditional.
+		rep, _, err := mgr.ProbeUpstream(context.Background(), cc, transport.ProbeOptions{ItemID: "item-uhd", PersistResult: false})
+		if err != nil {
+			t.Fatalf("ProbeUpstream(uhd): %v", err)
+		}
+		if rep.Status != transport.StatusConditional || !rep.HasCDNRedirect || !rep.ServerRedirectReady {
+			t.Fatalf("expected conditional CDN probe for UHD pattern, got %+v", rep)
+		}
+
+		// HEAD must NOT fabricate a same-origin redirect!
+		decHead, err := mgr.ResolveStream(context.Background(), transport.ResolveStreamRequest{
+			Session:     &storage.PlaybackSession{ID: "ps-uhd-h", UpstreamID: up.ID, UpstreamItemID: "item-uhd", StreamContainer: "mkv"},
+			CallContext: cc,
+			Method:      http.MethodHead,
+			Container:   "mkv",
+		})
+		if err != nil {
+			t.Fatalf("ResolveStream(HEAD): %v", err)
+		}
+		if decHead.Mode != transport.ModeProxy || decHead.OpenResponse == nil {
+			t.Fatalf("expected HEAD served via OpenResponse without bogus origin redirect, got %+v", decHead)
+		}
+		_ = decHead.OpenResponse.Body.Close()
+
+		// Query-only GET -> 302 to CDN with 0 extra CDN probe hits.
+		cdnProbeHits.Store(0)
+		decClean, err := mgr.ResolveStream(context.Background(), transport.ResolveStreamRequest{
+			Session:     &storage.PlaybackSession{ID: "ps-uhd-q", UpstreamID: up.ID, UpstreamItemID: "item-uhd", StreamContainer: "mkv"},
+			CallContext: cc,
+			Method:      http.MethodGet,
+			Container:   "mkv",
+		})
+		if err != nil || decClean.Mode != transport.ModeCDNRedirect {
+			t.Fatalf("expected cdn_redirect for query-only client, got dec=%+v err=%v", decClean, err)
+		}
+		if cdnProbeHits.Load() != 0 {
+			t.Fatalf("expected 0 CDN probe hits for query-only client, got %d", cdnProbeHits.Load())
+		}
+
+		// X-Emby-Authorization-only GET -> CDN tolerates it -> 302 CDN redirect!
+		decAuthOnly, err := mgr.ResolveStream(context.Background(), transport.ResolveStreamRequest{
+			Session:     &storage.PlaybackSession{ID: "ps-uhd-a", UpstreamID: up.ID, UpstreamItemID: "item-uhd", StreamContainer: "mkv"},
+			CallContext: cc,
+			Method:      http.MethodGet,
+			Container:   "mkv",
+			ClientHeaders: http.Header{
+				"X-Emby-Authorization": {`MediaBrowser Client="Infuse", Token="` + relayToken + `"`},
+			},
+		})
+		if err != nil || decAuthOnly.Mode != transport.ModeCDNRedirect {
+			t.Fatalf("expected cdn_redirect when target tolerates X-Emby-Authorization, got dec=%+v err=%v", decAuthOnly, err)
+		}
+
+		// X-Emby-Token GET -> compat probe detects 401 -> Smart Auto falls back cleanly to Proxy Pass (cached on 2nd call)!
+		cdnProbeHits.Store(0)
+		for i := 0; i < 2; i++ {
+			decTok, err := mgr.ResolveStream(context.Background(), transport.ResolveStreamRequest{
+				Session:     &storage.PlaybackSession{ID: "ps-uhd-t", UpstreamID: up.ID, UpstreamItemID: "item-uhd", StreamContainer: "mkv"},
+				CallContext: cc,
+				Method:      http.MethodGet,
+				Container:   "mkv",
+				ClientHeaders: http.Header{
+					"User-Agent":   {"SenPlayer/6.2.3"},
+					"X-Emby-Token": {relayToken},
+				},
+			})
+			if err != nil || decTok.Mode != transport.ModeProxy {
+				t.Fatalf("attempt %d: expected Smart Auto proxy fallback on X-Emby-Token clash, got dec=%+v err=%v", i, decTok, err)
+			}
+			if !strings.Contains(decTok.FallbackReason, "X-Emby-Token") {
+				t.Fatalf("attempt %d: expected FallbackReason naming X-Emby-Token, got %q", i, decTok.FallbackReason)
+			}
+		}
+		if cdnProbeHits.Load() != 1 {
+			t.Fatalf("expected 1 cached compat probe hit on CDN, got %d", cdnProbeHits.Load())
+		}
+		if leakedRelayToken.Load() {
+			t.Fatalf("SECURITY VIOLATION: real Relay local token leaked to CDN")
+		}
+	})
+
+	t.Run("308 Permanent Redirect normalizes to 302 Found for players", func(t *testing.T) {
+		cdnSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusPartialContent)
+		}))
+		t.Cleanup(cdnSrv.Close)
+
+		embySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Location", cdnSrv.URL+"/files/video.mkv?expires=1999999999&token=short_signed")
+			w.WriteHeader(http.StatusPermanentRedirect)
+		}))
+		t.Cleanup(embySrv.Close)
+
+		up := newTestUpstream(store, t, embySrv.URL)
+		mgr := transport.NewManager(store, upClient, config.Default().Transport, nil, logger)
+		mgr.SetAllowPrivateRedirectTargetsForTest(true)
+
+		dec, err := mgr.ResolveStream(context.Background(), transport.ResolveStreamRequest{
+			Session:     &storage.PlaybackSession{ID: "ps-308", UpstreamID: up.ID, UpstreamItemID: "vl-1", StreamContainer: "mkv"},
+			CallContext: testCallContext(up),
+			Method:      http.MethodGet,
+			Container:   "mkv",
+		})
+		if err != nil {
+			t.Fatalf("ResolveStream(308): %v", err)
+		}
+		if dec.Mode != transport.ModeCDNRedirect || dec.RedirectStatusCode != http.StatusFound {
+			t.Fatalf("expected 308 normalized to 302 Found, got mode=%s status=%d", dec.Mode, dec.RedirectStatusCode)
+		}
+	})
+}

@@ -25,12 +25,15 @@ import (
 	"relay/internal/library"
 	"relay/internal/metadata"
 	"relay/internal/metrics"
+	"relay/internal/oidc"
 	"relay/internal/proxy"
 	"relay/internal/quota"
+	"relay/internal/search"
 	"relay/internal/session"
 	"relay/internal/storage"
 	"relay/internal/transport"
 	"relay/internal/upstream"
+	"relay/internal/userstate"
 	"relay/migrations"
 )
 
@@ -42,6 +45,7 @@ type App struct {
 	Store          *storage.Store
 	Cipher         *account.Cipher
 	Auth           *auth.Service
+	OIDC           *oidc.Service
 	Accounts       *account.Service
 	Devices        *device.Manager
 	Metrics        *metrics.Collector
@@ -53,6 +57,8 @@ type App struct {
 	Cache          *cache.Cache
 	Library        *library.Service
 	Transport      *transport.Manager
+	Search         *search.Coordinator
+	UserState      *userstate.Service
 	Federation     *federation.Service
 	Proxy          *proxy.Streamer
 	APIHandler     *api.Handler
@@ -91,6 +97,17 @@ func New(ctx context.Context, cfg *config.Config, logger *slog.Logger) (*App, er
 		_ = store.Close()
 		return nil, fmt.Errorf("apply migrations: %w", err)
 	}
+	if mergeSum, mergeErr := store.MergeDuplicateVirtualItems(ctx); mergeErr != nil {
+		logger.Warn("startup duplicate virtual item merge failed", "err", mergeErr)
+	} else if mergeSum.TotalMerged() > 0 || mergeSum.SanitizedProviderIDs > 0 {
+		logger.Info("consolidated historical duplicate virtual items",
+			"sanitized_provider_ids", mergeSum.SanitizedProviderIDs,
+			"movies", mergeSum.MergedMovies,
+			"series", mergeSum.MergedSeries,
+			"seasons", mergeSum.MergedSeasons,
+			"episodes", mergeSum.MergedEpisodes,
+		)
+	}
 
 	serverID, err := ensureServerID(ctx, store)
 	if err != nil {
@@ -110,11 +127,27 @@ func New(ctx context.Context, cfg *config.Config, logger *slog.Logger) (*App, er
 		return nil, fmt.Errorf("init auth service: %w", err)
 	}
 
+	oidcSvc := oidc.NewService(store, cipher, authSvc, oidc.RuntimeConfig{
+		Enabled:         cfg.OIDC.Enabled,
+		ProviderName:    cfg.OIDC.ProviderName,
+		Issuer:          cfg.OIDC.Issuer,
+		ClientID:        cfg.OIDC.ClientID,
+		ClientSecret:    cfg.OIDC.ClientSecret,
+		TokenAuthMethod: cfg.OIDC.TokenAuthMethod,
+		Scopes:          cfg.OIDC.Scopes,
+		RedirectURI:     cfg.OIDC.RedirectURI,
+		HTTPTimeout:     cfg.OIDC.HTTPTimeout,
+		StateTTL:        cfg.OIDC.StateTTL,
+		ExchangeTTL:     cfg.OIDC.ExchangeTTL,
+	})
+
 	accountSvc := account.NewService(store, cipher)
 	deviceMgr := device.NewManager(store)
 	metricsCol := metrics.NewCollector(store, cfg.Metrics.FlushInterval)
 	quotaMgr := quota.NewManager(store, metricsCol, cfg.Security.SessionIdleTimeout)
+	userStateSvc := userstate.NewService(store, userstate.ConfigFromApp(cfg.UserState), logger)
 	sessMgr := session.NewManager(store, quotaMgr)
+	sessMgr.SetUserStateService(userStateSvc)
 	upClient := upstream.NewClient(logger)
 	mapper := metadata.NewMapper(store)
 	cacheStore := cache.New(cfg.Cache.DefaultTTL, cfg.Cache.MaxEntries)
@@ -137,7 +170,9 @@ func New(ctx context.Context, cfg *config.Config, logger *slog.Logger) (*App, er
 	apiHandler := api.NewHandler(api.Deps{
 		Config:         cfg,
 		Store:          store,
+		Cipher:         cipher,
 		Auth:           authSvc,
+		OIDC:           oidcSvc,
 		Accounts:       accountSvc,
 		Devices:        deviceMgr,
 		Quota:          quotaMgr,
@@ -146,6 +181,7 @@ func New(ctx context.Context, cfg *config.Config, logger *slog.Logger) (*App, er
 		IPResolver:     ipResolver,
 		Metrics:        metricsCol,
 		Library:        libSvc,
+		UserState:      userStateSvc,
 		Cache:          cacheStore,
 		StartedAt:      startedAt,
 		Logger:         logger,
@@ -153,6 +189,9 @@ func New(ctx context.Context, cfg *config.Config, logger *slog.Logger) (*App, er
 
 	transportMgr := transport.NewManager(store, upClient, cfg.Transport, apiHandler.CurrentTransportPolicy, logger)
 	apiHandler.SetTransportManager(transportMgr)
+	libSvc.SetFullLibraryScanProvider(apiHandler.CurrentFullLibraryScan)
+
+	searchCoord := search.NewCoordinator(store, mapper, cacheStore, apiHandler.CurrentSearchPolicy, logger)
 
 	fedSvc := federation.NewService(
 		store,
@@ -166,9 +205,15 @@ func New(ctx context.Context, cfg *config.Config, logger *slog.Logger) (*App, er
 		logger,
 	)
 	fedSvc.SetLibraryService(libSvc)
+	fedSvc.SetSearchCoordinator(searchCoord)
+	fedSvc.SetUserStateService(userStateSvc)
+	fedSvc.SetSchedulerPolicyProvider(apiHandler.CurrentSchedulerMode, cfg.Scheduler.Weights)
+	fedSvc.SetTransportManager(transportMgr)
+	apiHandler.SetFederationService(fedSvc)
 
 	streamer := proxy.NewStreamer(upClient, sessMgr, metricsCol, logger)
 	streamer.SetTransportManager(transportMgr)
+	streamer.SetStore(store)
 
 	embyHandler := emby.NewHandler(emby.Deps{
 		Store:      store,
@@ -197,6 +242,7 @@ func New(ctx context.Context, cfg *config.Config, logger *slog.Logger) (*App, er
 		Store:          store,
 		Cipher:         cipher,
 		Auth:           authSvc,
+		OIDC:           oidcSvc,
 		Accounts:       accountSvc,
 		Devices:        deviceMgr,
 		Metrics:        metricsCol,
@@ -208,6 +254,8 @@ func New(ctx context.Context, cfg *config.Config, logger *slog.Logger) (*App, er
 		Cache:          cacheStore,
 		Library:        libSvc,
 		Transport:      transportMgr,
+		Search:         searchCoord,
+		UserState:      userStateSvc,
 		Federation:     fedSvc,
 		Proxy:          streamer,
 		APIHandler:     apiHandler,
@@ -221,17 +269,19 @@ func New(ctx context.Context, cfg *config.Config, logger *slog.Logger) (*App, er
 	}, nil
 }
 
-// StartBackground launches the metrics aggregator, idle playback session reaper, and periodic library index sync.
+// StartBackground launches the metrics aggregator and idle playback session reaper.
+// Background full/periodic library scanning is permanently disabled in Single Catalog mode.
 func (a *App) StartBackground(ctx context.Context) {
 	go a.Metrics.Start(ctx)
 	go a.Quota.StartReaper(ctx, 30*time.Second)
-	if a.Library != nil {
-		go a.Library.StartPeriodicSync(ctx)
-	}
 }
 
-// Close cancels background library syncs, flushes pending metrics, and closes SQLite storage cleanly.
+// Close cancels background search completions and library syncs, flushes pending metrics,
+// and closes SQLite storage cleanly.
 func (a *App) Close() error {
+	if a.Search != nil {
+		a.Search.Close()
+	}
 	if a.Library != nil {
 		a.Library.Close()
 	}

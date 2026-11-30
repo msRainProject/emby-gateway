@@ -207,9 +207,9 @@ func (s *Store) CreateUserToken(ctx context.Context, t *UserToken) error {
 	now := time.Now().UTC()
 	t.CreatedAt = now
 	_, err := s.writer.ExecContext(ctx, `
-		INSERT INTO user_tokens (id, user_id, device_id, token_hash, token_type, label, last_used_at, expires_at, revoked_at, created_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		t.ID, t.UserID, t.DeviceID, t.TokenHash, t.TokenType, t.Label, now, t.ExpiresAt, t.RevokedAt, now,
+		INSERT INTO user_tokens (id, user_id, device_id, token_hash, token_type, label, oidc_session_key, last_used_at, expires_at, revoked_at, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		t.ID, t.UserID, t.DeviceID, t.TokenHash, t.TokenType, t.Label, t.OIDCSessionKey, now, t.ExpiresAt, t.RevokedAt, now,
 	)
 	return err
 }
@@ -217,7 +217,7 @@ func (s *Store) CreateUserToken(ctx context.Context, t *UserToken) error {
 func (s *Store) LookupActiveToken(ctx context.Context, tokenHash string) (*UserToken, *User, error) {
 	row := s.reader.QueryRowContext(ctx, `
 		SELECT
-			t.id, t.user_id, t.device_id, t.token_hash, t.token_type, t.label, t.last_used_at, t.expires_at, t.revoked_at, t.created_at,
+			t.id, t.user_id, t.device_id, t.token_hash, t.token_type, t.label, t.oidc_session_key, t.last_used_at, t.expires_at, t.revoked_at, t.created_at,
 			u.id, u.username, u.display_name, u.password_hash, u.role, u.auth_mode, u.enabled, u.expires_at,
 			u.max_concurrent_sessions, u.max_devices, u.bandwidth_limit_bps, u.traffic_limit_bytes, u.created_at, u.updated_at
 		FROM user_tokens t
@@ -231,7 +231,7 @@ func (s *Store) LookupActiveToken(ctx context.Context, tokenHash string) (*UserT
 	var enabled int
 	var userExp sql.NullTime
 	err := row.Scan(
-		&tok.ID, &tok.UserID, &devID, &tok.TokenHash, &tok.TokenType, &tok.Label, &lastUsed, &tokExp, &tokRev, &tok.CreatedAt,
+		&tok.ID, &tok.UserID, &devID, &tok.TokenHash, &tok.TokenType, &tok.Label, &tok.OIDCSessionKey, &lastUsed, &tokExp, &tokRev, &tok.CreatedAt,
 		&u.ID, &u.Username, &u.DisplayName, &u.PasswordHash, &u.Role, &u.AuthMode, &enabled, &userExp,
 		&u.MaxConcurrentSessions, &u.MaxDevices, &u.BandwidthLimitBPS, &u.TrafficLimitBytes, &u.CreatedAt, &u.UpdatedAt,
 	)

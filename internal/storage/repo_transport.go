@@ -3,6 +3,7 @@ package storage
 import (
 	"context"
 	"database/sql"
+	"strings"
 	"time"
 )
 
@@ -54,21 +55,35 @@ func (s *Store) SaveUpstreamTransportCheck(ctx context.Context, chk *UpstreamTra
 	if chk.RecommendedMode != "" {
 		lastResult = chk.Status + " (recommended: " + chk.RecommendedMode + ")"
 	}
+
+	var lastSuccess, prevStatus string
+	_ = tx.QueryRowContext(ctx, `
+		SELECT COALESCE(last_success_transport_mode, ''), COALESCE(direct_redirect_status, '')
+		FROM upstreams WHERE id = ?`, chk.UpstreamID).Scan(&lastSuccess, &prevStatus)
+	status := chk.Status
+	keepLastSuccess := (status == "unknown" || status == "failed") &&
+		(lastSuccess == "cdn_redirect" || lastSuccess == "direct")
+	if keepLastSuccess && (prevStatus == "supported" || prevStatus == "conditional") {
+		status = prevStatus
+	} else if keepLastSuccess {
+		status = "conditional"
+	}
+
 	_, err = tx.ExecContext(ctx, `
 		UPDATE upstreams SET
 			direct_redirect_status = ?,
-			direct_cdn_detected = ?,
+			direct_cdn_detected = CASE WHEN ? != 0 THEN 1 ELSE direct_cdn_detected END,
 			direct_ip_bound = ?,
 			direct_requires_auth_header = ?,
-			direct_range_supported = ?,
+			direct_range_supported = CASE WHEN ? != 0 THEN 1 ELSE direct_range_supported END,
 			direct_last_checked_at = ?,
 			direct_check_expires_at = ?,
 			direct_last_result = ?,
 			direct_fail_reason = ?,
-			proxy_fallback_reason = ?,
+			proxy_fallback_reason = CASE WHEN ? = 0 THEN proxy_fallback_reason ELSE ? END,
 			updated_at = ?
 		WHERE id = ?`,
-		chk.Status,
+		status,
 		boolToInt(chk.HasCDNRedirect),
 		boolToInt(chk.IPBoundSuspected),
 		boolToInt(chk.RequiresAuthHeader),
@@ -77,7 +92,7 @@ func (s *Store) SaveUpstreamTransportCheck(ctx context.Context, chk *UpstreamTra
 		chk.ExpiresAt,
 		lastResult,
 		chk.FailureReason,
-		chk.FallbackReason,
+		boolToInt(!keepLastSuccess), chk.FallbackReason,
 		now,
 		chk.UpstreamID,
 	)
@@ -167,6 +182,20 @@ func (s *Store) UpdateUpstreamLastSuccessTransport(ctx context.Context, upstream
 		mode, fallbackReason, fallbackReason, now, upstreamID,
 	)
 	return err
+}
+
+// LatestUpstreamPlaybackItem returns the most recently used upstream item id/title for probes.
+func (s *Store) LatestUpstreamPlaybackItem(ctx context.Context, upstreamID string) (itemID, title string) {
+	if s == nil || strings.TrimSpace(upstreamID) == "" {
+		return "", ""
+	}
+	_ = s.reader.QueryRowContext(ctx, `
+		SELECT upstream_item_id, COALESCE(item_title, '')
+		FROM playback_sessions
+		WHERE upstream_id = ? AND TRIM(upstream_item_id) != ''
+		ORDER BY last_heartbeat_at DESC
+		LIMIT 1`, strings.TrimSpace(upstreamID)).Scan(&itemID, &title)
+	return strings.TrimSpace(itemID), strings.TrimSpace(title)
 }
 
 // UpdateSessionTransport updates a playback session's observed transport mode, transport reason,

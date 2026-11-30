@@ -10,6 +10,7 @@ import (
 	"net/http/cookiejar"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"relay/internal/config"
@@ -54,15 +55,18 @@ type RuntimePolicy struct {
 // Manager coordinates Smart Auto / Direct Redirect / Proxy Pass decisions, non-following
 // redirect chain inspection, security validation, and controlled diagnostic probing.
 type Manager struct {
-	store       *storage.Store
-	upClient    *upstream.Client
-	cfg         config.TransportConfig
-	policyFn    func() RuntimePolicy
-	logger      *slog.Logger
+	store    *storage.Store
+	upClient *upstream.Client
+	cfg      config.TransportConfig
+	policyFn func() RuntimePolicy
+	logger   *slog.Logger
 
 	// allowPrivateRedirectTargets is strictly false in production so Relay never redirects
 	// clients to RFC1918/loopback/internal addresses. Only enabled by unit tests using httptest.
 	allowPrivateRedirectTargets bool
+
+	compatMu    sync.RWMutex
+	compatCache map[string]redirectCompatEntry
 }
 
 // NewManager creates a Transport Manager with safe production defaults.
@@ -110,8 +114,10 @@ func NormalizePolicyMode(raw string, allowInherit bool) (string, bool) {
 		return PolicyAuto, true
 	}
 	switch m {
-	case PolicyAuto, PolicyRedirect, PolicyProxy:
+	case PolicyAuto, PolicyRedirect, PolicyProxy, PolicyDirect:
 		return m, true
+	case PolicyRelay:
+		return PolicyProxy, true
 	case PolicyInherit:
 		return m, allowInherit
 	default:
@@ -145,18 +151,24 @@ func (m *Manager) EffectivePolicy(up storage.Upstream, clientName string) (strin
 	}
 
 	mode := strings.ToLower(strings.TrimSpace(up.TransportMode))
+	if mode == PolicyRelay {
+		mode = PolicyProxy
+	}
 	if mode == "" || mode == PolicyInherit {
 		mode = strings.ToLower(strings.TrimSpace(rp.DefaultMode))
+		if mode == PolicyRelay {
+			mode = PolicyProxy
+		}
 	}
-	if mode != PolicyAuto && mode != PolicyRedirect && mode != PolicyProxy {
+	if mode != PolicyAuto && mode != PolicyRedirect && mode != PolicyProxy && mode != PolicyDirect {
 		mode = PolicyAuto
 	}
 	if mode == PolicyProxy {
 		return PolicyProxy, ""
 	}
 	if !up.AllowDirectRedirect {
-		if mode == PolicyRedirect {
-			return PolicyRedirect, "upstream has allow_direct_redirect disabled"
+		if mode == PolicyRedirect || mode == PolicyDirect {
+			return mode, "upstream has allow_direct_redirect disabled"
 		}
 		return PolicyProxy, "upstream has direct redirect disabled"
 	}
@@ -233,7 +245,7 @@ func (m *Manager) ResolveStream(ctx context.Context, req ResolveStreamRequest) (
 			FallbackReason: disabledReason,
 		}, nil
 	}
-	if effMode == PolicyRedirect && disabledReason != "" {
+	if (effMode == PolicyRedirect || effMode == PolicyDirect) && disabledReason != "" {
 		return nil, fmt.Errorf("%w: %s", ErrDirectRedirectUnsupported, disabledReason)
 	}
 
@@ -381,10 +393,11 @@ func (m *Manager) inspectCandidateForStream(
 	initial candidateTarget,
 	effMode string,
 ) (*StreamDecision, error) {
+	allowTokenRedirect := CanAllowTokenRedirect(req.CallContext.Upstream, req.CallContext.Account)
 	// If boundURL itself is ALREADY a cross-origin CDN URL (e.g. returned directly inside
 	// PlaybackInfo DirectStreamUrl without requiring an upstream hop!), evaluate it directly!
 	if !initial.SameOrigin {
-		assessment := InspectRedirectURL(
+		assessment := InspectRedirectURLWithOptions(
 			originURL,
 			initial.URL,
 			false,
@@ -392,6 +405,7 @@ func (m *Manager) inspectCandidateForStream(
 			req.CallContext.Password,
 			req.CallContext.ExtraStreamHeaders,
 			false,
+			allowTokenRedirect,
 		)
 		if assessment.Safe {
 			if err := m.checkClientRedirectHostSSRF(ctx, req.CallContext.Upstream, initial.URL.Hostname()); err != nil {
@@ -400,6 +414,18 @@ func (m *Manager) inspectCandidateForStream(
 			}
 		}
 		if assessment.Safe {
+			if assessment.ContainsLongTermCred {
+				if ok, incompatReason := m.checkTokenRedirectClientCompat(ctx, originURL, req, initial.URL); !ok {
+					if effMode == PolicyRedirect || effMode == PolicyDirect {
+						return nil, fmt.Errorf("%w: %s", ErrDirectRedirectUnsupported, incompatReason)
+					}
+					return &StreamDecision{
+						Mode:           ModeProxy,
+						Reason:         "smart auto fallback to proxy pass",
+						FallbackReason: incompatReason,
+					}, nil
+				}
+			}
 			return &StreamDecision{
 				Mode:               ModeCDNRedirect,
 				RedirectURL:        initial.URL.String(),
@@ -489,7 +515,7 @@ func (m *Manager) inspectCandidateForStream(
 			}
 
 			nextSameOrig := upstream.IsSameOriginForCredentials(originURL, nextURL)
-			assessment := InspectRedirectURL(
+			assessment := InspectRedirectURLWithOptions(
 				originURL,
 				nextURL,
 				nextSameOrig,
@@ -497,6 +523,7 @@ func (m *Manager) inspectCandidateForStream(
 				req.CallContext.Password,
 				req.CallContext.ExtraStreamHeaders,
 				originSetCookie,
+				allowTokenRedirect,
 			)
 
 			// If this hop leaves the upstream origin to a safe CDN URL (or is a safe self-signed
@@ -508,6 +535,19 @@ func (m *Manager) inspectCandidateForStream(
 				}
 			}
 			if assessment.Safe {
+				if assessment.ContainsLongTermCred {
+					if ok, incompatReason := m.checkTokenRedirectClientCompat(ctx, originURL, req, nextURL); !ok {
+						if effMode == PolicyRedirect || effMode == PolicyDirect {
+							return nil, fmt.Errorf("%w: %s", ErrDirectRedirectUnsupported, incompatReason)
+						}
+						return &StreamDecision{
+							Mode:           ModeProxy,
+							Reason:         "smart auto fallback to proxy pass",
+							FallbackReason: incompatReason,
+							RedirectHops:   hop + 1,
+						}, nil
+					}
+				}
 				mode := ModeDirect
 				reason := fmt.Sprintf("authorized direct redirect (HTTP %d, hops=%d)", resp.StatusCode, hop+1)
 				if assessment.IsCDNRedirect {
@@ -524,12 +564,12 @@ func (m *Manager) inspectCandidateForStream(
 				}, nil
 			}
 
-			// Not safe to expose directly to client:
-			// If it's an internal same-origin redirect (e.g. /Videos/stream -> /play/video?api_key=...),
-			// follow it internally on Relay (using SSRFGuard) because the NEXT hop is often a safe CDN 302!
-			if nextSameOrig && !assessment.IsLoginRedirect {
+			// Not safe to expose directly to client. Follow internally (same-origin
+			// /play/video gates AND credentialed CDN hops) in case a later hop is a
+			// short-lived signed URL the player can use. Login/web UI is never followed.
+			if !assessment.IsLoginRedirect {
 				currURL = nextURL
-				currSameOrig = true
+				currSameOrig = nextSameOrig
 				continue
 			}
 
@@ -547,16 +587,64 @@ func (m *Manager) inspectCandidateForStream(
 
 		// Non-redirect response (200/206/304/416 or 4xx/5xx error).
 		switch resp.StatusCode {
-		case http.StatusOK,
-			http.StatusPartialContent,
-			http.StatusNotModified,
-			http.StatusRequestedRangeNotSatisfiable:
+		case http.StatusOK, http.StatusPartialContent:
+			// Never fabricate an origin-direct redirect from a HEAD response: some upstreams
+			// (such as UHD) answer HEAD with HTTP 200 on origin while answering GET with a 302
+			// to CDN. Serve HEAD metadata directly without poisoning session redirect bindings.
+			if req.Method == http.MethodHead {
+				if effMode == PolicyRedirect && !allowTokenRedirect {
+					_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxDrainBytes))
+					_ = resp.Body.Close()
+					return nil, fmt.Errorf("%w: upstream served HTTP %d directly without redirect", ErrDirectRedirectUnsupported, resp.StatusCode)
+				}
+				return &StreamDecision{
+					Mode:           ModeProxy,
+					OpenResponse:   resp,
+					Reason:         fmt.Sprintf("upstream served HEAD directly (HTTP %d)", resp.StatusCode),
+					FallbackReason: "HEAD request served directly without origin redirect",
+					RedirectHops:   hop,
+				}, nil
+			}
+			if effMode == PolicyRedirect && !allowTokenRedirect {
+				_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxDrainBytes))
+				_ = resp.Body.Close()
+				return nil, fmt.Errorf("%w: upstream served HTTP %d directly without redirect", ErrDirectRedirectUnsupported, resp.StatusCode)
+			}
+			if effMode == PolicyAuto || effMode == PolicyDirect || (effMode == PolicyRedirect && allowTokenRedirect) {
+				if direct, fallbackReason := m.tryOriginDirect(ctx, originURL, req, currURL, resp.StatusCode); direct != nil {
+					direct.RedirectHops = hop
+					direct.Reason = fmt.Sprintf("%s (upstream redirect hops=%d)", direct.Reason, hop)
+					_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxDrainBytes))
+					_ = resp.Body.Close()
+					return direct, nil
+				} else {
+					if effMode == PolicyRedirect {
+						_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxDrainBytes))
+						_ = resp.Body.Close()
+						return nil, fmt.Errorf("%w: %s", ErrDirectRedirectUnsupported, fallbackReason)
+					}
+					return &StreamDecision{
+						Mode:           ModeProxy,
+						OpenResponse:   resp,
+						Reason:         fmt.Sprintf("upstream served media directly (HTTP %d)", resp.StatusCode),
+						FallbackReason: fallbackReason,
+						RedirectHops:   hop,
+					}, nil
+				}
+			}
+			return &StreamDecision{
+				Mode:           ModeProxy,
+				OpenResponse:   resp,
+				Reason:         fmt.Sprintf("upstream served media directly (HTTP %d)", resp.StatusCode),
+				FallbackReason: "no safe redirect URL offered by upstream",
+				RedirectHops:   hop,
+			}, nil
+		case http.StatusNotModified, http.StatusRequestedRangeNotSatisfiable:
 			if effMode == PolicyRedirect {
 				_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxDrainBytes))
 				_ = resp.Body.Close()
 				return nil, fmt.Errorf("%w: upstream served HTTP %d directly without redirect", ErrDirectRedirectUnsupported, resp.StatusCode)
 			}
-			// Smart Auto: pass the already-open streaming response straight to Proxy Pass (zero double-fetch!).
 			return &StreamDecision{
 				Mode:           ModeProxy,
 				OpenResponse:   resp,
@@ -567,7 +655,18 @@ func (m *Manager) inspectCandidateForStream(
 		default:
 			snippet, _ := io.ReadAll(io.LimitReader(resp.Body, maxDrainBytes))
 			_ = resp.Body.Close()
-			return nil, upstream.ClassifyHTTPResponse(resp.StatusCode, string(snippet), resp.Header)
+			classified := upstream.ClassifyHTTPResponse(resp.StatusCode, string(snippet), resp.Header)
+			// Followed an unsafe cross-origin hop that did not yield a client-safe URL.
+			// Keep Smart Auto on Proxy Pass instead of failing the stream.
+			if hop > 0 && !currSameOrig && effMode != PolicyRedirect {
+				return &StreamDecision{
+					Mode:           ModeProxy,
+					Reason:         "smart auto fallback to proxy pass",
+					FallbackReason: classified.Error(),
+					RedirectHops:   hop,
+				}, nil
+			}
+			return nil, classified
 		}
 	}
 

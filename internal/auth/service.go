@@ -298,6 +298,16 @@ func (s *Service) Authenticate(ctx context.Context, username, password, rateKey 
 // IssueToken creates and persists a new opaque token for userID.
 // Expiration uses WebTokenTTL for "web" tokens and EmbyTokenTTL for "emby" tokens.
 func (s *Service) IssueToken(ctx context.Context, userID string, deviceID *string, tokenType, label string) (string, *storage.UserToken, error) {
+	return s.issueTokenWithSession(ctx, userID, deviceID, tokenType, label, "")
+}
+
+// IssueWebTokenWithOIDCSession creates and persists a web opaque token bound to an OIDC
+// back-channel logout session key.
+func (s *Service) IssueWebTokenWithOIDCSession(ctx context.Context, userID, label, oidcSessionKey string) (string, *storage.UserToken, error) {
+	return s.issueTokenWithSession(ctx, userID, nil, "web", label, strings.TrimSpace(oidcSessionKey))
+}
+
+func (s *Service) issueTokenWithSession(ctx context.Context, userID string, deviceID *string, tokenType, label, oidcSessionKey string) (string, *storage.UserToken, error) {
 	cleanUserID := strings.TrimSpace(userID)
 	if cleanUserID == "" {
 		return "", nil, errors.New("user id must not be empty")
@@ -328,19 +338,89 @@ func (s *Service) IssueToken(ctx context.Context, userID string, deviceID *strin
 	}
 
 	tok := &storage.UserToken{
-		UserID:     cleanUserID,
-		DeviceID:   devIDCopy,
-		TokenHash:  hash,
-		TokenType:  tokenType,
-		Label:      strings.TrimSpace(label),
-		LastUsedAt: &now,
-		ExpiresAt:  &expiresAt,
+		UserID:         cleanUserID,
+		DeviceID:       devIDCopy,
+		TokenHash:      hash,
+		TokenType:      tokenType,
+		Label:          strings.TrimSpace(label),
+		OIDCSessionKey: oidcSessionKey,
+		LastUsedAt:     &now,
+		ExpiresAt:      &expiresAt,
 	}
 
 	if err := s.store.CreateUserToken(ctx, tok); err != nil {
 		return "", nil, fmt.Errorf("create user token: %w", err)
 	}
 	return raw, tok, nil
+}
+
+// VerifyUserPassword verifies an authenticated user's current local password with rate limiting
+// for step-up actions (such as OIDC account linking and self-service password rotation).
+func (s *Service) VerifyUserPassword(ctx context.Context, userID, password, rateKey string) (*storage.User, error) {
+	cleanUserID := strings.TrimSpace(userID)
+	cleanIP := strings.TrimSpace(rateKey)
+	if cleanIP != "" {
+		if !s.rateLimiter.Allow("stepup-ip:" + cleanIP) {
+			return nil, ErrRateLimited
+		}
+	}
+	pairKey := "stepup:" + cleanIP + ":" + cleanUserID
+	if !s.rateLimiter.Allow(pairKey) {
+		return nil, ErrRateLimited
+	}
+
+	user, err := s.store.GetUserByID(ctx, cleanUserID)
+	if err != nil {
+		if errors.Is(err, storage.ErrNotFound) {
+			_, _ = VerifyPassword(password, s.dummyHash)
+			return nil, ErrInvalidCredentials
+		}
+		return nil, fmt.Errorf("lookup user: %w", err)
+	}
+
+	matched, err := VerifyPassword(password, user.PasswordHash)
+	if err != nil || !matched {
+		return nil, ErrInvalidCredentials
+	}
+	if !user.Enabled {
+		return nil, ErrUserDisabled
+	}
+	if user.ExpiresAt != nil && !user.ExpiresAt.After(time.Now().UTC()) {
+		return nil, ErrUserExpired
+	}
+
+	s.rateLimiter.Reset(pairKey)
+	return user, nil
+}
+
+// ChangePassword verifies currentPassword, validates newPassword strength, rotates the stored
+// Argon2id hash, revokes existing sessions, and issues a fresh web token for the caller so the
+// active portal session remains signed in.
+func (s *Service) ChangePassword(ctx context.Context, userID, currentPassword, newPassword, rateKey string) (*storage.User, string, int64, error) {
+	user, err := s.VerifyUserPassword(ctx, userID, currentPassword, rateKey)
+	if err != nil {
+		return nil, "", 0, err
+	}
+	if err := ValidatePasswordStrength(newPassword, user.Role == "admin"); err != nil {
+		return nil, "", 0, err
+	}
+	newHash, err := HashPassword(newPassword)
+	if err != nil {
+		return nil, "", 0, fmt.Errorf("hash password: %w", err)
+	}
+	if err := s.store.UpdateUserPassword(ctx, user.ID, newHash); err != nil {
+		return nil, "", 0, fmt.Errorf("update user password: %w", err)
+	}
+	revoked, err := s.store.RevokeUserTokens(ctx, user.ID)
+	if err != nil {
+		return nil, "", 0, fmt.Errorf("revoke user tokens: %w", err)
+	}
+	rawToken, _, err := s.IssueToken(ctx, user.ID, nil, "web", "self-password-rotation")
+	if err != nil {
+		return nil, "", revoked, fmt.Errorf("issue replacement web token: %w", err)
+	}
+	user.PasswordHash = newHash
+	return user, rawToken, revoked, nil
 }
 
 // ValidateToken verifies an opaque token against active persisted tokens, checking

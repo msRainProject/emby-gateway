@@ -7,6 +7,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 
+	"relay/internal/auth"
 	"relay/internal/session"
 	"relay/internal/storage"
 )
@@ -32,6 +33,21 @@ type accountSummaryResponse struct {
 	AuthorizedUpstreams []accountAuthorizedUpstream `json:"authorized_upstreams"`
 	Devices             []storage.Device            `json:"devices"`
 	ActiveSessions      []sessionView               `json:"active_sessions"`
+	OIDCEnabled         bool                        `json:"oidc_enabled"`
+	OIDCProviderName    string                      `json:"oidc_provider_name,omitempty"`
+	OIDCIdentity        *storage.UserOIDCIdentity   `json:"oidc_identity,omitempty"`
+}
+
+type accountChangePasswordRequest struct {
+	CurrentPassword string `json:"current_password"`
+	NewPassword     string `json:"new_password"`
+}
+
+type accountChangePasswordResponse struct {
+	User          *storage.User `json:"user"`
+	Token         string        `json:"token"`
+	CSRFToken     string        `json:"csrf_token"`
+	RevokedTokens int64         `json:"revoked_tokens"`
 }
 
 func (h *Handler) handleAccountSummary(w http.ResponseWriter, r *http.Request) {
@@ -101,6 +117,20 @@ func (h *Handler) handleAccountSummary(w http.ResponseWriter, r *http.Request) {
 
 	publicURL, embyEndpoint := h.resolvePublicEndpoints(r)
 
+	var oidcEnabled bool
+	var oidcProviderName string
+	var oidcIdentity *storage.UserOIDCIdentity
+	if h.deps.OIDC != nil {
+		opts := h.deps.OIDC.Options()
+		oidcEnabled = opts.Enabled
+		oidcProviderName = opts.ProviderName
+		if rec, oErr := h.deps.OIDC.GetUserIdentity(ctx, userID); oErr == nil {
+			oidcIdentity = rec
+		} else {
+			h.deps.Logger.Warn("load account oidc identity failed", "user_id", userID, "err", oErr)
+		}
+	}
+
 	writeJSON(w, http.StatusOK, accountSummaryResponse{
 		User:                ac.User,
 		PublicURL:           publicURL,
@@ -108,6 +138,66 @@ func (h *Handler) handleAccountSummary(w http.ResponseWriter, r *http.Request) {
 		AuthorizedUpstreams: upViews,
 		Devices:             devices,
 		ActiveSessions:      sessions,
+		OIDCEnabled:         oidcEnabled,
+		OIDCProviderName:    oidcProviderName,
+		OIDCIdentity:        oidcIdentity,
+	})
+}
+
+func (h *Handler) handleAccountChangePassword(w http.ResponseWriter, r *http.Request) {
+	ac, ok := authFromContext(r.Context())
+	if !ok || ac.User == nil {
+		writeError(w, http.StatusUnauthorized, "unauthorized", "authentication required")
+		return
+	}
+
+	var req accountChangePasswordRequest
+	if err := decodeJSON(w, r, &req); err != nil {
+		return
+	}
+
+	ipInfo := h.resolveClientIP(r)
+	updatedUser, newToken, revoked, err := h.deps.Auth.ChangePassword(
+		r.Context(),
+		ac.User.ID,
+		req.CurrentPassword,
+		req.NewPassword,
+		ipInfo.ClientRealIP,
+	)
+	if err != nil {
+		switch {
+		case errors.Is(err, auth.ErrRateLimited):
+			writeError(w, http.StatusTooManyRequests, "rate_limited", "too many password verification attempts; try again later")
+		case errors.Is(err, auth.ErrInvalidCredentials):
+			h.recordAudit(r.Context(), "auth", "warn", ac.User.ID, "", ipInfo.ClientRealIP, "account.password.change_failed",
+				"Self-service password change rejected: invalid current password", nil)
+			writeError(w, http.StatusUnauthorized, "invalid_credentials", "current password is incorrect")
+		case errors.Is(err, auth.ErrWeakPassword):
+			writeError(w, http.StatusBadRequest, "weak_password", err.Error())
+		case errors.Is(err, auth.ErrUserDisabled):
+			writeError(w, http.StatusForbidden, "user_disabled", "user account is disabled")
+		case errors.Is(err, auth.ErrUserExpired):
+			writeError(w, http.StatusForbidden, "user_expired", "user account has expired")
+		default:
+			h.deps.Logger.Error("self-service password change failed", "user_id", ac.User.ID, "err", err)
+			writeError(w, http.StatusInternalServerError, "internal_error", "failed to update password")
+		}
+		return
+	}
+
+	h.recordAudit(r.Context(), "auth", "info", ac.User.ID, "", ipInfo.ClientRealIP, "account.password.changed",
+		"User rotated local/Emby password from account portal",
+		map[string]any{
+			"username":       updatedUser.Username,
+			"revoked_tokens": revoked,
+		},
+	)
+
+	writeJSON(w, http.StatusOK, accountChangePasswordResponse{
+		User:          updatedUser,
+		Token:         newToken,
+		CSRFToken:     auth.CSRFToken(newToken),
+		RevokedTokens: revoked,
 	})
 }
 

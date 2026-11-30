@@ -75,10 +75,11 @@ func (m *Manager) SetLeaseProvider(lp LeaseProvider) {
 }
 
 // Reserve atomically checks user, upstream, and upstream account concurrency quotas
-// and inserts the playback session in SQLite.
-func (m *Manager) Reserve(ctx context.Context, sess *storage.PlaybackSession) error {
+// and inserts the playback session in SQLite. Same (user, device, item) live sessions
+// are replaced first; their IDs are returned so the caller can cancel stream leases.
+func (m *Manager) Reserve(ctx context.Context, sess *storage.PlaybackSession) ([]string, error) {
 	if sess == nil {
-		return errors.New("playback session is nil")
+		return nil, errors.New("playback session is nil")
 	}
 	return m.store.ReservePlaybackSession(ctx, sess)
 }

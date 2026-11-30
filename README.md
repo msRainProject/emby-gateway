@@ -16,6 +16,7 @@
 - **Device Mapping & Atomic Concurrency Quotas**: Stable per-`(user, device, upstream_account)` device identity mapping and atomic SQLite quota reservation distinguishing `local_tracked` sessions from upstream-reported state.
 - **Honest Client IP Resolution & Forwarding**: Trusted-proxy CIDR validation, spoofed-header stripping, explicit `standard` vs `trusted_forward` policies, and unverified status honesty.
 - **Embedded Admin & User Web UI**: First-run setup, login, overview, upstream diagnostics, user/device/session management, settings, and personal account portal.
+- **OpenID Connect (OIDC / Identity) Single Sign-On**: Explicit 1:1 local-user binding with PKCE S256, RS256/ES256/EdDSA JWKS verification, AES-256-GCM encrypted `client_secret` storage, SSRF-guarded discovery/token requests, Back-Channel Logout (revoking only matching OIDC Web sessions without interrupting Emby players), and self-service Emby local password rotation in `/account`.
 
 See [ARCHITECTURE.md](ARCHITECTURE.md) and [ROADMAP.md](ROADMAP.md) for architectural details and upcoming phases.
 

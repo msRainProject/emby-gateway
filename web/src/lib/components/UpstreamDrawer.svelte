@@ -9,6 +9,7 @@
     Plus,
     Radar,
     ShieldCheck,
+    Star,
     Trash2,
     UserCheck,
     XCircle
@@ -17,6 +18,8 @@
   import StatusBadge from './StatusBadge.svelte';
   import { api, ApiError } from '$lib/api';
   import {
+    directRedirectBadgeStatus,
+    directRedirectKind,
     formatAuthMode,
     formatCustomHeadersText,
     formatDateTime,
@@ -38,12 +41,10 @@
     TransportDiagnosticReport,
     TransportPolicyMode,
     UpstreamAccountView,
-    UpstreamLibraryDetail,
     UpstreamListItem,
     UpstreamTestResult,
     UpstreamTransportCheck,
-    User,
-    VirtualLibraryOverview
+    User
   } from '$lib/types';
 
   let {
@@ -59,7 +60,7 @@
   }: {
     item: UpstreamListItem | null;
     users?: User[];
-    initialTab?: 'diagnostics' | 'transport' | 'libraries' | 'settings' | 'accounts';
+    initialTab?: 'diagnostics' | 'transport' | 'settings' | 'accounts';
     isCurrentAdminBound?: boolean;
     boundUsersCount?: number;
     usersLoaded?: boolean;
@@ -68,12 +69,13 @@
     onDeleted: () => Promise<void> | void;
   } = $props();
 
-  let activeTab = $state<'diagnostics' | 'transport' | 'libraries' | 'settings' | 'accounts'>('diagnostics');
+  let activeTab = $state<'diagnostics' | 'transport' | 'settings' | 'accounts'>('diagnostics');
   let lastUpstreamId = $state<string | null>(null);
 
   // Transport tab state
   let transportMode = $state<TransportPolicyMode>('inherit');
   let allowDirectRedirect = $state(true);
+  let allowTokenRedirect = $state(false);
   let savingTransport = $state(false);
   let probingTransport = $state(false);
   let transportReport = $state<TransportDiagnosticReport | null>(null);
@@ -82,15 +84,6 @@
   let loadingTransportChecks = $state(false);
   let transportLoadSeq = 0;
   let transportProbeSeq = 0;
-
-  // Upstream libraries mapping tab state
-  let loadingLibraries = $state(false);
-  let discoveringLibraries = $state(false);
-  let savingLibraryMapping = $state(false);
-  let upstreamLibraries = $state<UpstreamLibraryDetail[]>([]);
-  let virtualLibraries = $state<VirtualLibraryOverview[]>([]);
-  let librariesError = $state<string | null>(null);
-  let librariesLoadSeq = 0;
 
   // Diagnostics state
   let testing = $state(false);
@@ -105,6 +98,9 @@
   let baseUrl = $state('');
   let enabled = $state(true);
   let priority = $state(100);
+  let primaryCatalog = $state(false);
+  let searchEnabled = $state(true);
+  let playbackEnabled = $state(true);
   let clientIpMode = $state<ClientIPMode>('standard');
   let forwardRealIp = $state(false);
   let allowPrivateCidrsText = $state('');
@@ -169,10 +165,7 @@
       transportProbeSeq++;
       confirmDelete = false;
       showAccountForm = false;
-      upstreamLibraries = [];
-      librariesError = null;
       syncFormFromItem(item);
-      void loadUpstreamLibraries(item.upstream.id);
       void loadTransportChecks(item.upstream.id);
     }
   });
@@ -218,7 +211,8 @@
         max_devices: u.max_devices ?? 20,
         max_online_devices: u.max_online_devices ?? 10,
         transport_mode: transportMode,
-        allow_direct_redirect: allowDirectRedirect
+        allow_direct_redirect: allowDirectRedirect,
+        allow_token_redirect: allowTokenRedirect
       });
       if (updated?.upstream) {
         syncFormFromItem(updated);
@@ -262,99 +256,19 @@
     }
   }
 
-  async function loadUpstreamLibraries(upstreamId: string) {
-    const seq = ++librariesLoadSeq;
-    loadingLibraries = true;
-    librariesError = null;
-    try {
-      const [upLibRes, vlibRes] = await Promise.all([
-        api.listUpstreamLibraries(upstreamId),
-        api.listVirtualLibraries()
-      ]);
-      if (seq !== librariesLoadSeq || item?.upstream.id !== upstreamId) return;
-      upstreamLibraries = upLibRes.libraries ?? [];
-      virtualLibraries = vlibRes.virtual_libraries ?? [];
-    } catch (err) {
-      if (seq !== librariesLoadSeq || item?.upstream.id !== upstreamId) return;
-      librariesError = err instanceof Error ? err.message : i18n.t('common.loadFailed');
-    } finally {
-      if (seq === librariesLoadSeq) {
-        loadingLibraries = false;
-      }
+  function hopNoteText(note: string): string {
+    const n = note.toLowerCase();
+    if (n.includes('allow_token_redirect')) {
+      return i18n.t('transport.hopNoteTokenAllowed');
     }
-  }
-
-  async function handleDiscoverUpstreamLibraries() {
-    if (!item) return;
-    const targetUpstreamId = item.upstream.id;
-    const seq = ++librariesLoadSeq;
-    discoveringLibraries = true;
-    librariesError = null;
-    try {
-      const res = await api.discoverUpstreamLibraries(targetUpstreamId);
-      if (seq !== librariesLoadSeq || item?.upstream.id !== targetUpstreamId) return;
-      upstreamLibraries = res.libraries ?? [];
-      if (virtualLibraries.length === 0) {
-        const vlibRes = await api.listVirtualLibraries();
-        if (seq !== librariesLoadSeq || item?.upstream.id !== targetUpstreamId) return;
-        virtualLibraries = vlibRes.virtual_libraries ?? [];
-      }
-      toast.success(
-        i18n.t('drawer.toastDiscovered', {
-          discovered: res.result?.discovered ?? 0,
-          auto: res.result?.auto_mapped ?? 0
-        })
-      );
-    } catch (err) {
-      if (seq !== librariesLoadSeq || item?.upstream.id !== targetUpstreamId) return;
-      const msg = err instanceof Error ? err.message : i18n.t('drawer.errDiscoverLibraries');
-      librariesError = msg;
-      toast.error(msg);
-    } finally {
-      if (seq === librariesLoadSeq) {
-        discoveringLibraries = false;
-      }
+    if (
+      n.includes('accesstoken') ||
+      n.includes('long-term credential') ||
+      n.includes('api_key')
+    ) {
+      return i18n.t('transport.hopNoteTokenLeak');
     }
-  }
-
-  async function handleUpstreamLibraryMappingChange(lib: UpstreamLibraryDetail, value: string) {
-    const targetUpstreamId = lib.upstream_id;
-    if (!targetUpstreamId) return;
-    savingLibraryMapping = true;
-    try {
-      if (value === '__unmapped__') {
-        await api.updateLibraryMappings([
-          {
-            upstream_id: targetUpstreamId,
-            upstream_library_id: lib.upstream_library_id,
-            status: 'unmapped'
-          }
-        ]);
-      } else if (value === '__ignored__') {
-        await api.updateLibraryMappings([
-          {
-            upstream_id: targetUpstreamId,
-            upstream_library_id: lib.upstream_library_id,
-            status: 'ignored'
-          }
-        ]);
-      } else {
-        await api.updateLibraryMappings([
-          {
-            upstream_id: targetUpstreamId,
-            upstream_library_id: lib.upstream_library_id,
-            status: 'mapped',
-            virtual_library_id: value
-          }
-        ]);
-      }
-      toast.success(i18n.t('drawer.toastMappingUpdated'));
-      await loadUpstreamLibraries(targetUpstreamId);
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : i18n.t('drawer.errMappingUpdate'));
-    } finally {
-      savingLibraryMapping = false;
-    }
+    return note;
   }
 
   function syncFormFromItem(src: UpstreamListItem) {
@@ -363,6 +277,9 @@
     baseUrl = u.base_url;
     enabled = u.enabled;
     priority = u.priority;
+    primaryCatalog = Boolean(u.primary_catalog);
+    searchEnabled = u.search_enabled !== false;
+    playbackEnabled = u.playback_enabled !== false;
     clientIpMode = u.client_ip_mode || 'standard';
     forwardRealIp = Boolean(u.forward_real_ip);
     allowPrivateCidrsText = parseUpstreamCIDRs(u).join('\n');
@@ -380,6 +297,7 @@
     customHeadersText = formatCustomHeadersText(u.custom_headers_json);
     transportMode = (u.transport_mode as TransportPolicyMode) || 'inherit';
     allowDirectRedirect = u.allow_direct_redirect !== false;
+    allowTokenRedirect = Boolean(u.allow_token_redirect);
     saveError = null;
   }
 
@@ -422,6 +340,9 @@
         base_url: baseUrl.trim(),
         enabled,
         priority: Number(priority),
+        primary_catalog: primaryCatalog,
+        search_enabled: searchEnabled,
+        playback_enabled: playbackEnabled,
         client_ip_mode: clientIpMode,
         forward_real_ip: clientIpMode === 'trusted_forward' ? forwardRealIp : false,
         allow_private_cidrs: parseMultilineList(allowPrivateCidrsText),
@@ -434,7 +355,8 @@
         max_devices: Number(maxDevices),
         max_online_devices: Number(maxOnlineDevices),
         transport_mode: transportMode,
-        allow_direct_redirect: allowDirectRedirect
+        allow_direct_redirect: allowDirectRedirect,
+        allow_token_redirect: allowTokenRedirect
       });
       if (updated?.upstream) {
         syncFormFromItem(updated);
@@ -578,17 +500,26 @@
 >
   {#snippet headerExtra()}
     {#if item}
-      <StatusBadge status={item.health?.status || 'unknown'} />
+      <div class="flex items-center gap-1.5">
+        {#if item.upstream.primary_catalog}
+          <span
+            class="inline-flex items-center gap-1 rounded-full border border-indigo-500/25 bg-indigo-500/10 px-2 py-0.5 text-[11px] font-medium leading-4 whitespace-nowrap text-indigo-700 dark:border-indigo-400/25 dark:bg-indigo-400/12 dark:text-indigo-300"
+          >
+            <Star class="h-3 w-3 fill-current" />
+            <span>{i18n.t('upstreams.primaryCatalogBadge')}</span>
+          </span>
+        {/if}
+        <StatusBadge status={item.health?.status || 'unknown'} />
+      </div>
     {/if}
   {/snippet}
 
   {#if item}
     <!-- Segmented Liquid Glass tab control -->
-    <div class="glass-pill mb-5 grid grid-cols-5 rounded-xl p-1 text-[11px] font-medium sm:text-xs">
+    <div class="glass-pill mb-5 grid grid-cols-4 rounded-xl p-1 text-[11px] font-medium sm:text-xs">
       {#each [
         { id: 'diagnostics', label: i18n.t('drawer.tabDiagnostics') },
         { id: 'transport', label: i18n.t('transport.tabTitle') },
-        { id: 'libraries', label: i18n.t('drawer.tabLibraries') },
         { id: 'accounts', label: i18n.t('drawer.tabAccounts', { count: item.accounts?.length ?? 0 }) },
         { id: 'settings', label: i18n.t('drawer.tabSettings') }
       ] as tab (tab.id)}
@@ -613,8 +544,17 @@
             <h3 class="text-xs font-semibold uppercase tracking-wider text-zinc-500 dark:text-zinc-400">
               {i18n.t('transport.sectionTitle')}
             </h3>
-            <StatusBadge status={up.direct_redirect_status || 'unknown'} />
+            <StatusBadge status={directRedirectBadgeStatus(directRedirectKind(up))} />
           </div>
+          {#if directRedirectKind(up) === 'blocked'}
+            <p class="text-[11px] leading-relaxed text-amber-700 dark:text-amber-300">
+              {i18n.t('transport.kindHintBlocked')}
+            </p>
+          {:else if directRedirectKind(up) === 'origin'}
+            <p class="text-[11px] leading-relaxed text-zinc-500 dark:text-zinc-400">
+              {i18n.t('transport.kindHintOrigin')}
+            </p>
+          {/if}
 
           {#if transportError}
             <div class="rounded-xl border border-rose-500/25 bg-rose-500/8 px-3 py-2 text-xs text-rose-700 dark:text-rose-300">
@@ -633,8 +573,12 @@
               <option value="inherit">{i18n.t('transport.modeInherit')}</option>
               <option value="auto">{i18n.t('transport.modeAuto')}</option>
               <option value="redirect">{i18n.t('transport.modeRedirect')}</option>
+              <option value="direct">{i18n.t('transport.modeDirect')}</option>
               <option value="proxy">{i18n.t('transport.modeProxy')}</option>
             </select>
+            <p class="mt-1 text-[11px] leading-relaxed text-zinc-500 dark:text-zinc-400">
+              {i18n.t('transport.modeAutoHint')}
+            </p>
           </div>
 
           <label class="flex items-start gap-2.5 rounded-xl border border-zinc-200/80 bg-zinc-50/70 p-3 text-xs dark:border-zinc-800 dark:bg-zinc-900/50">
@@ -649,6 +593,23 @@
               </strong>
               <span class="text-[11px] text-zinc-500 dark:text-zinc-400">
                 {i18n.t('transport.allowDirectHint')}
+              </span>
+            </span>
+          </label>
+
+          <label class="flex items-start gap-2.5 rounded-xl border border-amber-500/25 bg-amber-500/5 p-3 text-xs dark:border-amber-500/30 dark:bg-amber-500/10">
+            <input
+              type="checkbox"
+              bind:checked={allowTokenRedirect}
+              disabled={!allowDirectRedirect}
+              class="mt-0.5 rounded border-zinc-300"
+            />
+            <span>
+              <strong class="block font-medium text-zinc-900 dark:text-zinc-100">
+                {i18n.t('transport.allowTokenRedirectLabel')}
+              </strong>
+              <span class="text-[11px] text-zinc-500 dark:text-zinc-400">
+                {i18n.t('transport.allowTokenRedirectHint')}
               </span>
             </span>
           </label>
@@ -765,17 +726,37 @@
               <h4 class="text-xs font-semibold uppercase tracking-wider text-zinc-500 dark:text-zinc-400">
                 {i18n.t('transport.reportTitle')}
               </h4>
-              <StatusBadge status={transportReport.status} />
+              <StatusBadge
+                status={directRedirectBadgeStatus(
+                  directRedirectKind({
+                    direct_redirect_status: transportReport.status,
+                    direct_cdn_detected: transportReport.has_cdn_redirect
+                  })
+                )}
+              />
             </div>
 
             <div class="space-y-1 text-[11px] text-zinc-600 dark:text-zinc-300">
               <p>
                 <strong>{i18n.t('transport.reportItem')}:</strong>
                 {transportReport.tested_item_title || transportReport.tested_item_id || '—'}
-                (HTTP {transportReport.initial_status_code || '—'})
               </p>
               <p>
-                <strong>{i18n.t('transport.reportServerReady')}:</strong>
+                <strong>{i18n.t('transport.reportUpstreamStatus')}:</strong>
+                {#if transportReport.has_cdn_redirect || (transportReport.initial_status_code >= 300 && transportReport.initial_status_code < 400)}
+                  {i18n.t('transport.reportIssuedRedirect', {
+                    code: transportReport.initial_status_code || 302
+                  })}
+                {:else if transportReport.initial_status_code}
+                  {i18n.t('transport.reportOriginDirect', {
+                    code: transportReport.initial_status_code
+                  })}
+                {:else}
+                  —
+                {/if}
+              </p>
+              <p>
+                <strong>{i18n.t('transport.reportClientHandoff')}:</strong>
                 {transportReport.server_redirect_ready ? i18n.t('transport.yes') : i18n.t('transport.no')}
               </p>
               <p>
@@ -795,17 +776,23 @@
                 <p class="text-[11px] font-medium text-zinc-500 dark:text-zinc-400">
                   {i18n.t('transport.reportHops')}
                 </p>
-                {#each transportReport.hops as h (h.hop)}
+                {#each transportReport.hops as h, hopIdx (`${hopIdx}-${h.hop}-${h.target_host}`)}
                   <div class="rounded-lg border border-zinc-200/70 bg-zinc-50/70 p-2 font-mono text-[11px] dark:border-zinc-800 dark:bg-zinc-900/50">
                     <div class="flex items-center justify-between gap-2">
                       <span>#{h.hop} HTTP {h.status_code} → {h.target_scheme}://{h.target_host}</span>
-                      <StatusBadge status={h.safe_for_client ? 'supported' : 'unsupported'} showDot={false} />
+                      <StatusBadge
+                        status={h.safe_for_client ? 'supported' : 'redirect_blocked'}
+                        label={h.safe_for_client ? i18n.t('transport.hopSafe') : i18n.t('transport.hopUnsafe')}
+                        showDot={false}
+                      />
                     </div>
                     <p class="mt-0.5 truncate text-[10px] text-zinc-500 dark:text-zinc-400">
                       {h.target_path}{h.query_keys?.length ? `?keys=${h.query_keys.join(',')}` : ''}
                     </p>
                     {#if h.note}
-                      <p class="mt-0.5 text-[10px] text-amber-600 dark:text-amber-400">{h.note}</p>
+                      <p class="mt-0.5 text-[10px] leading-relaxed text-amber-600 dark:text-amber-400">
+                        {hopNoteText(h.note)}
+                      </p>
                     {/if}
                   </div>
                 {/each}
@@ -825,7 +812,14 @@
                 <div class="flex items-center justify-between gap-2 py-2">
                   <div class="min-w-0">
                     <div class="flex items-center gap-1.5">
-                      <StatusBadge status={chk.status} />
+                      <StatusBadge
+                        status={directRedirectBadgeStatus(
+                          directRedirectKind({
+                            direct_redirect_status: chk.status,
+                            direct_cdn_detected: chk.has_cdn_redirect
+                          })
+                        )}
+                      />
                       <span class="truncate font-mono text-[11px] text-zinc-700 dark:text-zinc-300">
                         {chk.tested_item_title || chk.tested_item_id || '—'}
                       </span>
@@ -846,6 +840,8 @@
         {/if}
       </div>
     {:else if activeTab === 'diagnostics'}
+      {@const diagApiLat = item.health?.api_latency_ms || item.health?.latency_ms || 0}
+      {@const diagMediaTtfb = item.health?.media_ttfb_ms ?? 0}
       <div class="space-y-4">
         <!-- Live Health Summary -->
         <div class="surface-card p-4">
@@ -882,10 +878,15 @@
               </div>
             </div>
             <div>
-              <span class="text-zinc-500 dark:text-zinc-400">{i18n.t('drawer.latency')}</span>
+              <span class="text-zinc-500 dark:text-zinc-400">{i18n.t('drawer.apiLatency')}</span>
               <p class="tnum mt-1 font-mono text-sm font-medium text-zinc-900 dark:text-zinc-100">
-                {item.health?.latency_ms ? `${item.health.latency_ms} ms` : '—'}
+                {diagApiLat ? `${diagApiLat} ms` : '—'}
               </p>
+              {#if diagMediaTtfb > 0}
+                <p class="tnum font-mono text-[10px] text-zinc-500 dark:text-zinc-400">
+                  {i18n.t('upstreams.mediaTtfb', { ms: diagMediaTtfb })}
+                </p>
+              {/if}
             </div>
             <div>
               <span class="text-zinc-500 dark:text-zinc-400">{i18n.t('drawer.lastCheck')}</span>
@@ -1022,123 +1023,6 @@
               {/if}
             </div>
           {/if}
-        {/if}
-      </div>
-    {:else if activeTab === 'libraries'}
-      <div class="space-y-4">
-        <div class="flex flex-wrap items-center justify-between gap-2">
-          <div class="min-w-0 flex-1">
-            <h3 class="text-xs font-semibold uppercase tracking-wider text-zinc-500 dark:text-zinc-400">
-              {i18n.t('drawer.librariesTitle')}
-            </h3>
-            <p class="mt-0.5 text-xs text-zinc-500 dark:text-zinc-400">
-              {i18n.t('drawer.librariesDesc')}
-            </p>
-          </div>
-          <button
-            type="button"
-            class="btn-primary shrink-0"
-            disabled={discoveringLibraries}
-            onclick={handleDiscoverUpstreamLibraries}
-          >
-            {#if discoveringLibraries}
-              <Loader2 class="h-3.5 w-3.5 animate-spin" />
-              <span>{i18n.t('drawer.discoveringLibraries')}</span>
-            {:else}
-              <Radar class="h-3.5 w-3.5" />
-              <span>{i18n.t('drawer.discoverLibraries')}</span>
-            {/if}
-          </button>
-        </div>
-
-        {#if librariesError}
-          <div class="overflow-hidden rounded-xl border border-rose-500/25 bg-rose-500/8 px-3.5 py-2.5 text-xs break-words [overflow-wrap:anywhere] text-rose-700 dark:text-rose-300">
-            {librariesError}
-          </div>
-        {/if}
-
-        {#if loadingLibraries}
-          <div class="surface-card flex items-center justify-center gap-2 p-6 text-xs text-zinc-500 dark:text-zinc-400">
-            <Loader2 class="h-4 w-4 animate-spin" />
-            <span>{i18n.t('common.loading')}</span>
-          </div>
-        {:else if upstreamLibraries.length === 0}
-          <div class="surface-card p-6 text-center text-xs text-zinc-500 dark:text-zinc-400">
-            {i18n.t('drawer.noDiscoveredLibraries')}
-          </div>
-        {:else}
-          <div class="space-y-2.5">
-            {#each upstreamLibraries as lib (lib.upstream_library_id)}
-              {@const selectValue =
-                lib.status === 'mapped' && lib.virtual_library_id
-                  ? lib.virtual_library_id
-                  : lib.status === 'ignored'
-                    ? '__ignored__'
-                    : '__unmapped__'}
-              <div class="surface-card p-3.5">
-                <div class="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-                  <div class="min-w-0 flex-1">
-                    <div class="flex flex-wrap items-center gap-2">
-                      <span class="truncate text-sm font-medium text-zinc-900 dark:text-zinc-100">
-                        {lib.name}
-                      </span>
-                      <StatusBadge status={lib.status} />
-                      {#if lib.collection_type}
-                        <span class="font-mono text-[11px] text-zinc-500 dark:text-zinc-400">
-                          {lib.collection_type}
-                        </span>
-                      {/if}
-                      {#if lib.sync_state}
-                        <StatusBadge status={lib.sync_state.status} />
-                      {/if}
-                    </div>
-                    <div class="mt-1 flex flex-wrap items-center gap-3 text-[11px] text-zinc-500 dark:text-zinc-400">
-                      {#if lib.item_count_reported > 0}
-                        <span class="tnum">
-                          {i18n.t('drawer.libraryReportedCount', { count: lib.item_count_reported })}
-                        </span>
-                      {/if}
-                      {#if lib.status === 'unmapped' && lib.suggested_virtual_library_name}
-                        <span>
-                          {i18n.t('drawer.librarySuggested', {
-                            name: lib.suggested_virtual_library_name,
-                            pct: Math.round((lib.suggestion_confidence || 0) * 100)
-                          })}
-                        </span>
-                      {/if}
-                      {#if lib.sync_state?.last_sync_completed_at}
-                        <span>
-                          {i18n.t('libraries.lastUpdated', {
-                            time: formatRelativeTime(lib.sync_state.last_sync_completed_at)
-                          })}
-                        </span>
-                      {/if}
-                    </div>
-                  </div>
-
-                  <div class="shrink-0 sm:w-48">
-                    <select
-                      aria-label={i18n.t('drawer.libraryMappingSelect')}
-                      class="input-field py-1.5 text-xs"
-                      disabled={savingLibraryMapping}
-                      value={selectValue}
-                      onchange={(e) =>
-                        handleUpstreamLibraryMappingChange(
-                          lib,
-                          (e.currentTarget as HTMLSelectElement).value
-                        )}
-                    >
-                      <option value="__unmapped__">{i18n.t('drawer.libraryOptionUnmapped')}</option>
-                      <option value="__ignored__">{i18n.t('drawer.libraryOptionIgnored')}</option>
-                      {#each virtualLibraries as vl (vl.id)}
-                        <option value={vl.id}>{vl.name}</option>
-                      {/each}
-                    </select>
-                  </div>
-                </div>
-              </div>
-            {/each}
-          </div>
         {/if}
       </div>
     {:else if activeTab === 'accounts'}
@@ -1471,6 +1355,60 @@
           <label class="flex items-center gap-2 text-xs text-zinc-700 dark:text-zinc-300">
             <input type="checkbox" bind:checked={enabled} class="rounded border-zinc-300" />
             <span>{i18n.t('drawer.enabledSchedule')}</span>
+          </label>
+        </div>
+
+        <div class="surface-card space-y-3 p-4">
+          <p class="text-xs font-semibold uppercase tracking-wider text-zinc-500 dark:text-zinc-400">
+            {i18n.t('drawer.rolesSection')}
+          </p>
+
+          <label class="flex items-start gap-2.5 rounded-xl border border-zinc-200/80 bg-zinc-50/70 p-3 text-xs dark:border-zinc-800 dark:bg-zinc-900/50">
+            <input
+              type="checkbox"
+              bind:checked={primaryCatalog}
+              class="mt-0.5 rounded border-zinc-300"
+            />
+            <span>
+              <strong class="block font-medium text-zinc-900 dark:text-zinc-100">
+                {i18n.t('upstreams.rolePrimaryLabel')}
+              </strong>
+              <span class="text-[11px] text-zinc-500 dark:text-zinc-400">
+                {i18n.t('upstreams.rolePrimaryDesc')}
+              </span>
+            </span>
+          </label>
+
+          <label class="flex items-start gap-2.5 rounded-xl border border-zinc-200/80 bg-zinc-50/70 p-3 text-xs dark:border-zinc-800 dark:bg-zinc-900/50">
+            <input
+              type="checkbox"
+              bind:checked={searchEnabled}
+              class="mt-0.5 rounded border-zinc-300"
+            />
+            <span>
+              <strong class="block font-medium text-zinc-900 dark:text-zinc-100">
+                {i18n.t('upstreams.roleSearchLabel')}
+              </strong>
+              <span class="text-[11px] text-zinc-500 dark:text-zinc-400">
+                {i18n.t('upstreams.roleSearchDesc')}
+              </span>
+            </span>
+          </label>
+
+          <label class="flex items-start gap-2.5 rounded-xl border border-zinc-200/80 bg-zinc-50/70 p-3 text-xs dark:border-zinc-800 dark:bg-zinc-900/50">
+            <input
+              type="checkbox"
+              bind:checked={playbackEnabled}
+              class="mt-0.5 rounded border-zinc-300"
+            />
+            <span>
+              <strong class="block font-medium text-zinc-900 dark:text-zinc-100">
+                {i18n.t('upstreams.rolePlaybackLabel')}
+              </strong>
+              <span class="text-[11px] text-zinc-500 dark:text-zinc-400">
+                {i18n.t('upstreams.rolePlaybackDesc')}
+              </span>
+            </span>
           </label>
         </div>
 

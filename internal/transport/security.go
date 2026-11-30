@@ -8,6 +8,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"relay/internal/storage"
 )
 
 // RedactURL produces a log-safe URL summary containing scheme, host, sanitized path, and sorted
@@ -99,20 +101,31 @@ type URLSafetyAssessment struct {
 	IsLoginRedirect      bool
 	IsHTTPSDowngrade     bool
 	HasTempSignature     bool
+	NeedsUnauthProbe     bool
 	Reason               string
 }
 
-var longTermCredQueryKeys = map[string]struct{}{
+var tokenCredQueryKeys = map[string]struct{}{
 	"api_key":              {},
 	"api-key":              {},
 	"apikey":               {},
 	"x-emby-token":         {},
 	"x-mediabrowser-token": {},
-	"password":             {},
-	"pw":                   {},
-	"passwd":               {},
-	"secret":               {},
-	"client_secret":        {},
+}
+
+var passwordCredQueryKeys = map[string]struct{}{
+	"password":      {},
+	"pw":            {},
+	"passwd":        {},
+	"secret":        {},
+	"client_secret": {},
+}
+
+// CanAllowTokenRedirect reports whether an upstream explicitly opted in to passing through
+// token-carrying 302 redirect URLs (default is strictly false). Passwords, userinfo, HTTPS
+// downgrades, login redirects, extra auth headers, and private IPs remain strictly forbidden.
+func CanAllowTokenRedirect(up storage.Upstream, _ storage.UpstreamAccount) bool {
+	return up.AllowTokenRedirect
 }
 
 var strongSignatureQueryKeys = []string{
@@ -181,6 +194,23 @@ func InspectRedirectURL(
 	extraHeaders http.Header,
 	originSetCookie bool,
 ) URLSafetyAssessment {
+	return InspectRedirectURLWithOptions(originURL, targetURL, sameOrigin, accessToken, password, extraHeaders, originSetCookie, false)
+}
+
+// InspectRedirectURLWithOptions evaluates redirect URL safety with an optional per-upstream
+// personal opt-in (allowTokenRedirect) that permits AccessToken/api_key query parameters on
+// non-shared accounts while still strictly forbidding passwords, userinfo, HTTPS downgrades,
+// login redirects, extra auth headers, and same-origin cookie sessions.
+func InspectRedirectURLWithOptions(
+	originURL *url.URL,
+	targetURL *url.URL,
+	sameOrigin bool,
+	accessToken string,
+	password string,
+	extraHeaders http.Header,
+	originSetCookie bool,
+	allowTokenRedirect bool,
+) URLSafetyAssessment {
 	out := URLSafetyAssessment{
 		IsCDNRedirect: !sameOrigin,
 	}
@@ -221,46 +251,93 @@ func InspectRedirectURL(
 		}
 	}
 
-	// Reject any URL containing the upstream account's long-term AccessToken or Password
-	// across raw URL, multi-decoded Path, query keys, and query values.
-	if containsAnySecret(targetURL.String(), accessToken, password) ||
-		containsAnySecret(targetURL.EscapedPath(), accessToken, password) ||
-		containsAnySecret(targetURL.Path, accessToken, password) ||
-		containsAnySecret(targetURL.RawQuery, accessToken, password) {
-		out.ContainsLongTermCred = true
-		out.Reason = "redirect URL exposes upstream long-term credential"
-		return out
-	}
-
-	// Inspect query parameters for long-term credential keys and temporary signature indicators.
+	// Passwords and secrets are ALWAYS strictly forbidden regardless of allowTokenRedirect.
 	q := targetURL.Query()
-	hasStrongSig := false
-	hasExpiryParam := false
 	for k, vals := range q {
-		if containsAnySecret(k, accessToken, password) {
+		if containsAnySecret(k, "", password) {
 			out.ContainsLongTermCred = true
 			out.Reason = "redirect query parameter name exposes upstream credential"
 			return out
 		}
 		lk := strings.ToLower(strings.TrimSpace(k))
-		if _, forbidden := longTermCredQueryKeys[lk]; forbidden {
+		if _, isPwKey := passwordCredQueryKeys[lk]; isPwKey {
 			out.ContainsLongTermCred = true
 			out.Reason = fmt.Sprintf("redirect URL contains sensitive query parameter %q", k)
 			return out
 		}
-		// Reject generic access_token on the upstream origin (long-term Emby credential).
-		if sameOrigin && (lk == "access_token" || lk == "accesstoken") {
-			out.ContainsLongTermCred = true
-			out.Reason = fmt.Sprintf("same-origin redirect contains %q", k)
-			return out
-		}
 		for _, v := range vals {
-			if containsAnySecret(v, accessToken, password) {
+			if containsAnySecret(v, "", password) {
 				out.ContainsLongTermCred = true
-				out.Reason = "redirect query parameter contains upstream credential"
+				out.Reason = fmt.Sprintf("redirect query %q contains upstream AccessToken/password", k)
 				return out
 			}
 		}
+	}
+	if containsAnySecret(targetURL.String(), "", password) ||
+		containsAnySecret(targetURL.EscapedPath(), "", password) ||
+		containsAnySecret(targetURL.Path, "", password) ||
+		containsAnySecret(targetURL.RawQuery, "", password) {
+		out.ContainsLongTermCred = true
+		out.Reason = "redirect URL exposes upstream long-term credential"
+		return out
+	}
+
+	// Inspect AccessToken / token query parameters. When allowTokenRedirect is false (default),
+	// reject immediately; when true (personal/non-shared opt-in), record ContainsLongTermCred
+	// for log/path redaction and continue evaluating remaining safety checks.
+	hasTokenInQuery := false
+	tokenBlockReason := ""
+	for k, vals := range q {
+		if containsAnySecret(k, accessToken, "") {
+			out.ContainsLongTermCred = true
+			if tokenBlockReason == "" {
+				tokenBlockReason = "redirect query parameter name exposes upstream credential"
+			}
+		}
+		for _, v := range vals {
+			if containsAnySecret(v, accessToken, "") {
+				out.ContainsLongTermCred = true
+				hasTokenInQuery = true
+				if tokenBlockReason == "" {
+					tokenBlockReason = fmt.Sprintf("redirect query %q contains upstream AccessToken/password", k)
+				}
+			}
+		}
+		lk := strings.ToLower(strings.TrimSpace(k))
+		if _, isTokKey := tokenCredQueryKeys[lk]; isTokKey {
+			out.ContainsLongTermCred = true
+			hasTokenInQuery = true
+			if tokenBlockReason == "" {
+				tokenBlockReason = fmt.Sprintf("redirect URL contains sensitive query parameter %q", k)
+			}
+		}
+		if sameOrigin && (lk == "access_token" || lk == "accesstoken") {
+			out.ContainsLongTermCred = true
+			hasTokenInQuery = true
+			if tokenBlockReason == "" {
+				tokenBlockReason = fmt.Sprintf("same-origin redirect contains %q", k)
+			}
+		}
+	}
+	if !out.ContainsLongTermCred && (containsAnySecret(targetURL.String(), accessToken, "") ||
+		containsAnySecret(targetURL.EscapedPath(), accessToken, "") ||
+		containsAnySecret(targetURL.Path, accessToken, "") ||
+		containsAnySecret(targetURL.RawQuery, accessToken, "")) {
+		out.ContainsLongTermCred = true
+		if tokenBlockReason == "" {
+			tokenBlockReason = "redirect URL exposes upstream long-term credential"
+		}
+	}
+	if out.ContainsLongTermCred && !allowTokenRedirect {
+		out.Reason = tokenBlockReason
+		return out
+	}
+
+	// Inspect remaining query keys for temporary signatures.
+	hasStrongSig := false
+	hasExpiryParam := false
+	for k := range q {
+		lk := strings.ToLower(strings.TrimSpace(k))
 		for _, sigKey := range strongSignatureQueryKeys {
 			if lk == sigKey {
 				hasStrongSig = true
@@ -280,15 +357,15 @@ func InspectRedirectURL(
 		return out
 	}
 
-	// Same-origin redirects require a self-contained temporary signature + expiry and must not
-	// rely on origin Set-Cookie sessions (which Relay cannot transfer to the player via 302).
+	// Same-origin redirects require a self-contained temporary signature + expiry (or opted-in token
+	// query auth) and must not rely on origin Set-Cookie sessions (which Relay cannot transfer via 302).
 	if sameOrigin {
 		if originSetCookie {
 			out.RequiresAuthHeader = true
 			out.Reason = "same-origin redirect depends on upstream session cookie"
 			return out
 		}
-		if !out.HasTempSignature {
+		if !out.HasTempSignature && !(allowTokenRedirect && hasTokenInQuery) {
 			out.RequiresAuthHeader = true
 			out.Reason = "same-origin redirect lacks self-contained temporary signature with expiry"
 			return out
@@ -296,6 +373,9 @@ func InspectRedirectURL(
 	}
 
 	out.Safe = true
+	if out.ContainsLongTermCred && allowTokenRedirect {
+		out.Reason = "allowed by personal allow_token_redirect opt-in"
+	}
 	return out
 }
 
@@ -379,11 +459,234 @@ func IsRedirectStatus(statusCode int) bool {
 }
 
 // ClientRedirectStatusCode maps upstream redirect codes to safe player-compatible 302/307 codes.
+// Permanent redirects (301/308) are normalized to 302 Found so media players do not cache
+// short-lived signed CDN URLs permanently or stumble on strict 307/308 handling for GET/HEAD streams.
 func ClientRedirectStatusCode(upstreamStatus int) int {
 	switch upstreamStatus {
-	case http.StatusTemporaryRedirect, http.StatusPermanentRedirect:
+	case http.StatusTemporaryRedirect:
 		return http.StatusTemporaryRedirect
 	default:
 		return http.StatusFound
 	}
+}
+
+var clientForwardedAuthHeaderOrder = []string{
+	"X-Emby-Token",
+	"X-MediaBrowser-Token",
+	"X-Emby-Authorization",
+	"Authorization",
+}
+
+// ClientAuthHeaderNames returns the canonical names of Emby authentication headers present on an
+// incoming client stream request. HTTP media engines (FFmpeg/libavformat, mpv, KSPlayer, URLSession
+// for custom X-* headers) commonly forward these headers onto HTTP 302/307 redirect targets, where
+// Relay's token can conflict with upstream token-checking endpoints.
+func ClientAuthHeaderNames(headers http.Header) []string {
+	if len(headers) == 0 {
+		return nil
+	}
+	var out []string
+	for _, name := range clientForwardedAuthHeaderOrder {
+		if strings.TrimSpace(headers.Get(name)) != "" {
+			out = append(out, name)
+		}
+	}
+	return out
+}
+
+// ClientAuthHeaderSignature returns a stable comma-joined list of Emby auth header names present
+// on an incoming client request (values are never included).
+func ClientAuthHeaderSignature(headers http.Header) string {
+	names := ClientAuthHeaderNames(headers)
+	if len(names) == 0 {
+		return ""
+	}
+	return strings.Join(names, ",")
+}
+
+// NormalizeClientUAFamily collapses a raw client User-Agent into a coarse player-engine family
+// label suitable for cache and redirect-binding keys without storing raw UA strings.
+func NormalizeClientUAFamily(rawUA string) string {
+	ua := strings.ToLower(strings.TrimSpace(rawUA))
+	if ua == "" {
+		return ""
+	}
+	switch {
+	case strings.Contains(ua, "applecoremedia"):
+		return "applecoremedia"
+	case strings.Contains(ua, "lavf"):
+		return "lavf"
+	case strings.Contains(ua, "senplayer"):
+		return "senplayer"
+	case strings.Contains(ua, "infuse"):
+		return "infuse"
+	case strings.Contains(ua, "vidhub"):
+		return "vidhub"
+	case strings.Contains(ua, "fileball"):
+		return "fileball"
+	case strings.Contains(ua, "mpv"):
+		return "mpv"
+	case strings.Contains(ua, "vlc"):
+		return "vlc"
+	case strings.Contains(ua, "exoplayer") || strings.Contains(ua, "androidxmedia3"):
+		return "exoplayer"
+	case strings.Contains(ua, "emby"):
+		return "emby"
+	case strings.Contains(ua, "jellyfin"):
+		return "jellyfin"
+	case strings.Contains(ua, "mozilla"):
+		return "browser"
+	default:
+		if idx := strings.IndexAny(ua, "/ "); idx > 0 {
+			ua = ua[:idx]
+		}
+		if len(ua) > 32 {
+			ua = ua[:32]
+		}
+		return ua
+	}
+}
+
+// StripClientUnsafeQuery returns a copy of u with long-term credential query parameters removed.
+// The original URL is not modified. Nil in → nil out.
+func StripClientUnsafeQuery(u *url.URL, accessToken, password string) *url.URL {
+	if u == nil {
+		return nil
+	}
+	cloned := *u
+	q := u.Query()
+	changed := false
+	for k, vals := range q {
+		lk := strings.ToLower(strings.TrimSpace(k))
+		_, isTok := tokenCredQueryKeys[lk]
+		_, isPw := passwordCredQueryKeys[lk]
+		if isTok || isPw {
+			q.Del(k)
+			changed = true
+			continue
+		}
+		if containsAnySecret(k, accessToken, password) {
+			q.Del(k)
+			changed = true
+			continue
+		}
+		keep := vals[:0]
+		for _, v := range vals {
+			if containsAnySecret(v, accessToken, password) {
+				changed = true
+				continue
+			}
+			keep = append(keep, v)
+		}
+		if len(keep) == 0 {
+			q.Del(k)
+			changed = true
+		} else if len(keep) != len(vals) {
+			q[k] = keep
+			changed = true
+		}
+	}
+	if !changed && cloned.User == nil {
+		return &cloned
+	}
+	cloned.User = nil
+	cloned.RawQuery = q.Encode()
+	return &cloned
+}
+
+// InferURLExpiry returns the soonest absolute expiry encoded in a signed URL, if any.
+func InferURLExpiry(targetURL *url.URL) *time.Time {
+	if targetURL == nil {
+		return nil
+	}
+	now := time.Now().UTC()
+	q := targetURL.Query()
+	var soonest *time.Time
+	consider := func(ts time.Time) {
+		if ts.IsZero() || !ts.After(now) {
+			return
+		}
+		if soonest == nil || ts.Before(*soonest) {
+			t := ts.UTC()
+			soonest = &t
+		}
+	}
+	for k, vals := range q {
+		if len(vals) == 0 {
+			continue
+		}
+		lk := strings.ToLower(strings.TrimSpace(k))
+		raw := strings.TrimSpace(vals[0])
+		if raw == "" {
+			continue
+		}
+		switch lk {
+		case "expires", "expire", "exp", "x-oss-expires", "e":
+			if ts, err := strconv.ParseInt(raw, 10, 64); err == nil && ts > 1_000_000_000 {
+				if ts > 10_000_000_000 {
+					ts /= 1000
+				}
+				consider(time.Unix(ts, 0).UTC())
+			}
+		case "x-amz-expires":
+			if secs, err := strconv.ParseInt(raw, 10, 64); err == nil && secs > 0 {
+				exp := now.Add(time.Duration(secs) * time.Second)
+				if amzDate := strings.TrimSpace(q.Get("X-Amz-Date")); amzDate != "" {
+					if issued, err := time.Parse("20060102T150405Z", amzDate); err == nil {
+						exp = issued.Add(time.Duration(secs) * time.Second)
+					}
+				}
+				consider(exp)
+			}
+		}
+	}
+	return soonest
+}
+
+// AssessOriginDirectHandoff classifies a (usually same-origin) stream URL for client 302 after
+// long-term credentials have been stripped. Unsigned origin URLs are never auto-safe: the caller
+// must prove an unauthenticated Range GET returns 206/200 from this URL. CDN signed URLs that
+// already pass InspectRedirectURL are Safe without a probe.
+func AssessOriginDirectHandoff(
+	originURL *url.URL,
+	targetURL *url.URL,
+	accessToken string,
+	password string,
+	extraHeaders http.Header,
+) URLSafetyAssessment {
+	if targetURL == nil {
+		return URLSafetyAssessment{Reason: "origin direct target URL is empty"}
+	}
+	sameOrigin := false
+	if originURL != nil && strings.EqualFold(originURL.Scheme, targetURL.Scheme) &&
+		strings.EqualFold(canonicalHost(originURL), canonicalHost(targetURL)) {
+		sameOrigin = true
+	}
+	out := InspectRedirectURL(originURL, targetURL, sameOrigin, accessToken, password, extraHeaders, false)
+	if out.Safe {
+		return out
+	}
+	if out.ContainsLongTermCred || out.IsLoginRedirect || out.IsHTTPSDowngrade {
+		return out
+	}
+	if !sameOrigin {
+		return out
+	}
+	if reqAuth, why := RequiresExtraAuthHeaders(extraHeaders); reqAuth {
+		out.RequiresAuthHeader = true
+		out.Reason = why
+		return out
+	}
+	out.NeedsUnauthProbe = true
+	out.Safe = false
+	out.RequiresAuthHeader = false
+	out.Reason = "origin stream has no signed CDN URL; unauthenticated Range proof required"
+	return out
+}
+
+func canonicalHost(u *url.URL) string {
+	if u == nil {
+		return ""
+	}
+	return strings.ToLower(strings.TrimSpace(u.Host))
 }

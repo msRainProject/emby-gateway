@@ -652,7 +652,7 @@ func TestE2E_02_MediaBrowsingVirtualIDsAndStateSync(t *testing.T) {
 		t.Fatal("Path was not stripped from Latest item")
 	}
 
-	// 5. /Users/{uid}/Items/Resume
+	// 5. /Users/{uid}/Items/Resume starts clean for a fresh Relay user (never inherits upstream Resume).
 	resp, body = env.doEmby(http.MethodGet, "/Users/"+env.aliceID+"/Items/Resume", env.aliceToken, nil, nil)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("GET Resume failed: status=%d body=%s", resp.StatusCode, body)
@@ -661,12 +661,11 @@ func TestE2E_02_MediaBrowsingVirtualIDsAndStateSync(t *testing.T) {
 		Items []map[string]any `json:"Items"`
 	}
 	mustUnmarshal(t, body, &resumeRes)
-	if len(resumeRes.Items) != 1 || anyString(resumeRes.Items[0]["Name"]) != "Kassa" {
-		t.Fatalf("unexpected Resume response: %s", body)
+	if len(resumeRes.Items) != 0 {
+		t.Fatalf("expected clean local Resume for new Relay user (no upstream inheritance), got: %s", body)
 	}
-	ep1VIDFromResume := anyString(resumeRes.Items[0]["Id"])
 
-	// 6. TV Hierarchy: Series -> Seasons -> Episodes -> NextUp.
+	// 6. TV Hierarchy: Series -> Seasons -> Episodes -> Local Resume & NextUp.
 	resp, body = env.doEmby(http.MethodGet, "/Users/"+env.aliceID+"/Items?ParentId="+showsViewID, env.aliceToken, nil, nil)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("GET TV Shows failed: status=%d body=%s", resp.StatusCode, body)
@@ -710,14 +709,31 @@ func TestE2E_02_MediaBrowsingVirtualIDsAndStateSync(t *testing.T) {
 	if len(episodesRes.Items) != 2 {
 		t.Fatalf("expected 2 episodes, got %d", len(episodesRes.Items))
 	}
-	if anyString(episodesRes.Items[0]["Id"]) != ep1VIDFromResume {
-		t.Fatalf("episode1 virtual ID unstable between Resume (%q) and Episodes (%q)", ep1VIDFromResume, anyString(episodesRes.Items[0]["Id"]))
-	}
+	ep1VID := anyString(episodesRes.Items[0]["Id"])
 	ep2VID := anyString(episodesRes.Items[1]["Id"])
 	if _, hasPath := episodesRes.Items[0]["Path"]; hasPath {
 		t.Fatal("Path was not stripped from episode")
 	}
 
+	// Record local in-progress watch on ep1 -> appears in local /Items/Resume.
+	if err := env.app.Store.UpsertPlaybackHistory(context.Background(), env.aliceID, ep1VID, 600_000_000, false, false); err != nil {
+		t.Fatalf("UpsertPlaybackHistory ep1: %v", err)
+	}
+	resp, body = env.doEmby(http.MethodGet, "/Users/"+env.aliceID+"/Items/Resume", env.aliceToken, nil, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET local Resume failed: status=%d body=%s", resp.StatusCode, body)
+	}
+	resumeRes.Items = nil
+	mustUnmarshal(t, body, &resumeRes)
+	if len(resumeRes.Items) != 1 || anyString(resumeRes.Items[0]["Id"]) != ep1VID || anyString(resumeRes.Items[0]["Name"]) != "Kassa" {
+		t.Fatalf("unexpected local Resume response: %s", body)
+	}
+
+	// Mark ep1 Played locally -> drops from Resume and advances local /Shows/NextUp to ep2!
+	resp, body = env.doEmby(http.MethodPost, "/Users/"+env.aliceID+"/PlayedItems/"+ep1VID, env.aliceToken, nil, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("POST PlayedItems ep1 failed: status=%d body=%s", resp.StatusCode, body)
+	}
 	resp, body = env.doEmby(http.MethodGet, "/Shows/NextUp", env.aliceToken, nil, nil)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("GET NextUp failed: status=%d body=%s", resp.StatusCode, body)
@@ -727,7 +743,7 @@ func TestE2E_02_MediaBrowsingVirtualIDsAndStateSync(t *testing.T) {
 	}
 	mustUnmarshal(t, body, &nextUpRes)
 	if len(nextUpRes.Items) != 1 || anyString(nextUpRes.Items[0]["Id"]) != ep2VID {
-		t.Fatalf("unexpected NextUp response: %s (want ep2=%q)", body, ep2VID)
+		t.Fatalf("unexpected local NextUp response: %s (want ep2=%q)", body, ep2VID)
 	}
 
 	// 7. /Search/Hints?searchTerm=Andor
@@ -1088,29 +1104,27 @@ func TestE2E_03_04_05_PlaybackRangeStreamingLifecycleAndAffinity(t *testing.T) {
 		t.Fatalf("POST /Sessions/Playing/Stopped = %d, want 204: %s", rStop.StatusCode, bStop)
 	}
 
-	// Verify playback_history updated in SQLite.
+	// Verify playback_history updated in SQLite (completion >= 90% marks Played=true, clears PositionTicks=0, increments PlayCount once).
 	hist, err := env.app.Store.GetPlaybackHistory(context.Background(), env.aliceID, movie1VID)
 	if err != nil {
 		t.Fatalf("GetPlaybackHistory failed: %v", err)
 	}
-	if hist.PositionTicks != 68000000000 || !hist.Played || hist.PlayCount < 1 {
+	if hist.PositionTicks != 0 || !hist.Played || hist.PlayCount != 1 {
 		t.Fatalf("unexpected playback_history: %+v", hist)
 	}
 
-	// Verify mock upstream received all 3 lifecycle events with UPSTREAM IDs (not virtual IDs).
+	// Verify mock upstream did NOT receive personal Playing/Progress sync, and received only
+	// the protocol-level /Stopped session release with translated UPSTREAM IDs and PositionTicks=0.
 	events := env.mock.PlaybackEvents()
-	if len(events) != 3 {
-		t.Fatalf("expected 3 forwarded playback events on mock upstream, got %d", len(events))
+	if len(events) != 1 {
+		t.Fatalf("expected only protocol-level /Stopped session release on mock upstream, got %d (%+v)", len(events), events)
 	}
-	wantSubs := []string{"", "/Progress", "/Stopped"}
-	for i, wantSub := range wantSubs {
-		ev := events[i]
-		if ev.SubPath != wantSub {
-			t.Fatalf("event[%d].SubPath = %q, want %q", i, ev.SubPath, wantSub)
-		}
-		if ev.ItemID != mockMovie1ID || ev.MediaSourceID != mockMovie1MSID || !strings.HasPrefix(ev.PlaySessionID, "up-ps-") {
-			t.Fatalf("event[%d] did not translate to upstream IDs: %+v", i, ev)
-		}
+	ev := events[0]
+	if ev.SubPath != "/Stopped" {
+		t.Fatalf("event[0].SubPath = %q, want /Stopped", ev.SubPath)
+	}
+	if ev.ItemID != mockMovie1ID || ev.MediaSourceID != mockMovie1MSID || !strings.HasPrefix(ev.PlaySessionID, "up-ps-") {
+		t.Fatalf("event[0] did not translate to upstream IDs: %+v", ev)
 	}
 
 	// Verify local quota was freed: 0 active sessions and new PlaybackInfo succeeds.
@@ -1193,60 +1207,43 @@ func TestE2E_06_DeviceUnauthorized(t *testing.T) {
 // Scenario 7: Quota Exceeded (A: Local Atomic Race; B: Upstream 403 Stream Limit)
 // ---------------------------------------------------------------------------
 func TestE2E_07_QuotaExceeded(t *testing.T) {
-	t.Run("LocalAtomicRace", func(t *testing.T) {
+	t.Run("SameItemReusesSession", func(t *testing.T) {
 		env := newTestEnv(t, envOptions{
 			maxPlaybackSessions: 1,
-			userMaxSessions:     5,
+			userMaxSessions:     1,
 		})
 		_, movie1VID, _ := env.discoverMovies(env.aliceToken, env.aliceID)
 
-		const total = 5
-		startCh := make(chan struct{})
-		results := make(chan int, total)
-		var wg sync.WaitGroup
-
-		for i := 0; i < total; i++ {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				<-startCh
-				req, err := http.NewRequest(http.MethodPost, env.relaySrv.URL+"/emby/Items/"+movie1VID+"/PlaybackInfo", bytes.NewReader([]byte("{}")))
-				if err != nil {
-					results <- -1
-					return
-				}
-				req.Header.Set("Content-Type", "application/json")
-				req.Header.Set("X-Emby-Token", env.aliceToken)
-				req.Header.Set("X-Emby-Authorization", testInfuseAuth)
-				resp, err := env.httpClient.Do(req)
-				if err != nil {
-					results <- -2
-					return
-				}
-				_, _ = io.Copy(io.Discard, resp.Body)
-				_ = resp.Body.Close()
-				results <- resp.StatusCode
-			}()
+		resp1, body1 := env.doEmby(http.MethodPost, "/emby/Items/"+movie1VID+"/PlaybackInfo", env.aliceToken, nil, map[string]any{})
+		if resp1.StatusCode != http.StatusOK {
+			t.Fatalf("first PlaybackInfo status=%d, want 200", resp1.StatusCode)
 		}
-
-		close(startCh)
-		wg.Wait()
-		close(results)
-
-		okCount := 0
-		quotaCount := 0
-		var statuses []int
-		for st := range results {
-			statuses = append(statuses, st)
-			switch st {
-			case http.StatusOK:
-				okCount++
-			case http.StatusTooManyRequests:
-				quotaCount++
-			}
+		resp2, body2 := env.doEmby(http.MethodPost, "/emby/Items/"+movie1VID+"/PlaybackInfo", env.aliceToken, nil, map[string]any{})
+		if resp2.StatusCode != http.StatusOK {
+			t.Fatalf("repeat PlaybackInfo same item status=%d, want 200: %s", resp2.StatusCode, body2)
 		}
-		if okCount != 1 || quotaCount != total-1 {
-			t.Fatalf("concurrent PlaybackInfo race results: statuses=%v (want strictly 1x200 and %dx429)", statuses, total-1)
+		var pb1, pb2 map[string]any
+		mustUnmarshal(t, body1, &pb1)
+		mustUnmarshal(t, body2, &pb2)
+		if pb1["PlaySessionId"] != pb2["PlaySessionId"] || pb1["PlaySessionId"] == nil {
+			t.Fatalf("expected reused PlaySessionId, got %v then %v", pb1["PlaySessionId"], pb2["PlaySessionId"])
+		}
+	})
+
+	t.Run("DifferentItemHitsUserQuota", func(t *testing.T) {
+		env := newTestEnv(t, envOptions{
+			maxPlaybackSessions: 5,
+			userMaxSessions:     1,
+		})
+		_, movie1VID, movie2VID := env.discoverMovies(env.aliceToken, env.aliceID)
+
+		resp1, _ := env.doEmby(http.MethodPost, "/emby/Items/"+movie1VID+"/PlaybackInfo", env.aliceToken, nil, map[string]any{})
+		if resp1.StatusCode != http.StatusOK {
+			t.Fatalf("movie1 PlaybackInfo status=%d, want 200", resp1.StatusCode)
+		}
+		resp2, body2 := env.doEmby(http.MethodPost, "/emby/Items/"+movie2VID+"/PlaybackInfo", env.aliceToken, nil, map[string]any{})
+		if resp2.StatusCode != http.StatusTooManyRequests {
+			t.Fatalf("movie2 PlaybackInfo status=%d, want 429: %s", resp2.StatusCode, body2)
 		}
 	})
 
@@ -1293,18 +1290,18 @@ func TestE2E_08_UnauthorizedAndTokenRefresh(t *testing.T) {
 			t.Fatalf("expected 1 auth call and non-empty token, got calls=%d tok=%q", env.mock.AuthCallCount(), firstToken)
 		}
 
-		// Inject single 401 Token expired on /Resume.
+		// Inject single 401 Token expired on /Latest (proxied upstream endpoint).
 		env.mock.SetFault(faultInjection{
 			StatusCode:  http.StatusUnauthorized,
 			Body:        `{"Message":"Token expired"}`,
-			MatchPath:   "/Resume",
+			MatchPath:   "/Latest",
 			IncludeAuth: false,
 			Remaining:   1,
 		})
 
-		resp, body = env.doEmby(http.MethodGet, "/Users/"+env.aliceID+"/Items/Resume", env.aliceToken, nil, nil)
+		resp, body = env.doEmby(http.MethodGet, "/Users/"+env.aliceID+"/Items/Latest", env.aliceToken, nil, nil)
 		if resp.StatusCode != http.StatusOK {
-			t.Fatalf("expected transparent re-auth + 200 OK on /Resume, got %d: %s", resp.StatusCode, body)
+			t.Fatalf("expected transparent re-auth + 200 OK on /Latest, got %d: %s", resp.StatusCode, body)
 		}
 		if env.mock.AuthCallCount() != 2 {
 			t.Fatalf("expected 2 total upstream auth calls (initial + refresh), got %d", env.mock.AuthCallCount())
@@ -1374,10 +1371,10 @@ func TestE2E_09_IPPolicyRejectedAndCrossUserIsolation(t *testing.T) {
 	env.mock.SetFault(faultInjection{
 		StatusCode: http.StatusForbidden,
 		Body:       `{"Message":"Access blocked by IP policy"}`,
-		MatchPath:  "/Resume",
+		MatchPath:  "/Latest",
 		Remaining:  1,
 	})
-	resp, body := env.doEmby(http.MethodGet, "/Users/"+env.aliceID+"/Items/Resume", env.aliceToken, nil, nil)
+	resp, body := env.doEmby(http.MethodGet, "/Users/"+env.aliceID+"/Items/Latest", env.aliceToken, nil, nil)
 	if resp.StatusCode != http.StatusForbidden {
 		t.Fatalf("upstream IP policy 403 returned %d, want 403: %s", resp.StatusCode, body)
 	}
@@ -1447,11 +1444,11 @@ func TestE2E_10_UpstreamRateLimited(t *testing.T) {
 		StatusCode: http.StatusTooManyRequests,
 		Body:       `{"Message":"Too Many Requests"}`,
 		Headers:    map[string]string{"Retry-After": "7"},
-		MatchPath:  "/Resume",
+		MatchPath:  "/Latest",
 		Remaining:  1,
 	})
 
-	resp, body := env.doEmby(http.MethodGet, "/Users/"+env.aliceID+"/Items/Resume", env.aliceToken, nil, nil)
+	resp, body := env.doEmby(http.MethodGet, "/Users/"+env.aliceID+"/Items/Latest", env.aliceToken, nil, nil)
 	if resp.StatusCode != http.StatusTooManyRequests {
 		t.Fatalf("expected 429 Too Many Requests, got %d: %s", resp.StatusCode, body)
 	}
@@ -1479,11 +1476,11 @@ func TestE2E_11_UpstreamBadGateway(t *testing.T) {
 	env.mock.SetFault(faultInjection{
 		StatusCode: http.StatusBadGateway,
 		Body:       `Bad Gateway`,
-		MatchPath:  "/Resume",
+		MatchPath:  "/Latest",
 		Remaining:  1,
 	})
 
-	resp, body := env.doEmby(http.MethodGet, "/Users/"+env.aliceID+"/Items/Resume", env.aliceToken, nil, nil)
+	resp, body := env.doEmby(http.MethodGet, "/Users/"+env.aliceID+"/Items/Latest", env.aliceToken, nil, nil)
 	if resp.StatusCode != http.StatusBadGateway {
 		t.Fatalf("expected 502 Bad Gateway, got %d: %s", resp.StatusCode, body)
 	}
@@ -1513,7 +1510,7 @@ func TestE2E_12_UpstreamTimeout(t *testing.T) {
 	defer env.mock.SetDelay(0)
 
 	start := time.Now()
-	resp, body := env.doEmby(http.MethodGet, "/Users/"+env.aliceID+"/Items/Resume", env.aliceToken, nil, nil)
+	resp, body := env.doEmby(http.MethodGet, "/Users/"+env.aliceID+"/Items/Latest", env.aliceToken, nil, nil)
 	elapsed := time.Since(start)
 
 	if resp.StatusCode != http.StatusGatewayTimeout && resp.StatusCode != http.StatusBadGateway {
@@ -1622,7 +1619,7 @@ func TestE2E_13_ConnectionDropClientCancelAndUpstreamReset(t *testing.T) {
 
 		// Part 1: Hijack & abruptly close TCP connection before headers on JSON call.
 		env.mock.SetHijackMode("before_headers")
-		r1, b1 := env.doEmby(http.MethodGet, "/Users/"+env.aliceID+"/Items/Resume", env.aliceToken, nil, nil)
+		r1, b1 := env.doEmby(http.MethodGet, "/Users/"+env.aliceID+"/Items/Latest", env.aliceToken, nil, nil)
 		if r1.StatusCode != http.StatusBadGateway {
 			t.Fatalf("hijacked upstream JSON returned %d, want 502: %s", r1.StatusCode, b1)
 		}
@@ -1654,7 +1651,7 @@ func TestE2E_13_ConnectionDropClientCancelAndUpstreamReset(t *testing.T) {
 
 		// Part 3: Server remains healthy and serves subsequent requests normally.
 		env.mock.SetHijackMode("")
-		rHealthy, bHealthy := env.doEmby(http.MethodGet, "/Users/"+env.aliceID+"/Items/Resume", env.aliceToken, nil, nil)
+		rHealthy, bHealthy := env.doEmby(http.MethodGet, "/Users/"+env.aliceID+"/Items/Latest", env.aliceToken, nil, nil)
 		if rHealthy.StatusCode != http.StatusOK {
 			t.Fatalf("subsequent healthy request failed: %d %s", rHealthy.StatusCode, bHealthy)
 		}
@@ -2106,8 +2103,10 @@ func TestE2E_18_VirtualLibraryFederationRestartStabilityAndMigration(t *testing.
 		t.Fatalf("setup admin = %d: %s", resp.StatusCode, body)
 	}
 	var adminAuth struct {
-		User  struct{ ID string `json:"id"` } `json:"user"`
-		Token string                          `json:"token"`
+		User struct {
+			ID string `json:"id"`
+		} `json:"user"`
+		Token string `json:"token"`
 	}
 	mustUnmarshal(t, body, &adminAuth)
 
@@ -2125,8 +2124,12 @@ func TestE2E_18_VirtualLibraryFederationRestartStabilityAndMigration(t *testing.
 			t.Fatalf("create up%d = %d: %s", i+1, rUp.StatusCode, bUp)
 		}
 		var upCreated struct {
-			Upstream struct{ ID string `json:"id"` } `json:"upstream"`
-			Accounts []struct{ ID string `json:"id"` } `json:"accounts"`
+			Upstream struct {
+				ID string `json:"id"`
+			} `json:"upstream"`
+			Accounts []struct {
+				ID string `json:"id"`
+			} `json:"accounts"`
 		}
 		mustUnmarshal(t, bUp, &upCreated)
 		rPerm, bPerm := doReq(ts1.URL, http.MethodPut, "/api/v1/users/"+adminAuth.User.ID+"/permissions", adminAuth.Token, "", map[string]any{
@@ -2147,7 +2150,9 @@ func TestE2E_18_VirtualLibraryFederationRestartStabilityAndMigration(t *testing.
 	}
 	var embyAuth struct {
 		AccessToken string `json:"AccessToken"`
-		User        struct{ ID string `json:"Id"` } `json:"User"`
+		User        struct {
+			ID string `json:"Id"`
+		} `json:"User"`
 	}
 	mustUnmarshal(t, bLogin, &embyAuth)
 
@@ -2173,9 +2178,22 @@ func TestE2E_18_VirtualLibraryFederationRestartStabilityAndMigration(t *testing.
 	}
 	mustUnmarshal(t, bItems, &itemsDTO)
 	if len(itemsDTO.Items) != 1 {
-		t.Fatalf("expected 1 deduplicated Interstellar across 2 upstreams, got %d: %s", len(itemsDTO.Items), bItems)
+		t.Fatalf("expected 1 Interstellar from Primary Catalog Up1, got %d: %s", len(itemsDTO.Items), bItems)
 	}
 	movieVIDBeforeRestart := anyString(itemsDTO.Items[0]["Id"])
+
+	// Federated search discovers Up2's matching copy under the same VirtualItemID (on-demand cross-upstream link).
+	rSearch, bSearch := doReq(ts1.URL, http.MethodGet, "/emby/Users/"+embyAuth.User.ID+"/Items?SearchTerm=Interstellar&Recursive=true", "", embyAuth.AccessToken, nil, nil)
+	if rSearch.StatusCode != http.StatusOK {
+		t.Fatalf("search = %d: %s", rSearch.StatusCode, bSearch)
+	}
+	var searchDTO struct {
+		Items []map[string]any `json:"Items"`
+	}
+	mustUnmarshal(t, bSearch, &searchDTO)
+	if len(searchDTO.Items) != 1 || anyString(searchDTO.Items[0]["Id"]) != movieVIDBeforeRestart {
+		t.Fatalf("expected 1 deduplicated Interstellar matching %q, got %s", movieVIDBeforeRestart, bSearch)
+	}
 
 	// Poster failover: Up1 returns 502 for poster -> Relay automatically falls back to Up2 and returns 200 PNG!
 	rImg, bImg := doReq(ts1.URL, http.MethodGet, "/emby/Items/"+movieVIDBeforeRestart+"/Images/Primary", "", embyAuth.AccessToken, nil, nil)

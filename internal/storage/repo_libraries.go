@@ -632,7 +632,7 @@ func (s *Store) ListMediaSourcesByVirtualItemID(ctx context.Context, virtualItem
 	rows, err := s.reader.QueryContext(ctx, `
 		SELECT id, virtual_item_id, upstream_id, upstream_item_id, upstream_media_source_id,
 			container, protocol, bitrate, size_bytes, width, height, video_codec, hdr_format,
-			audio_codec, subtitle_count, edition_tag, raw_source_json, updated_at
+			audio_codec, audio_tracks, subtitle_count, supports_direct_play, edition_tag, raw_source_json, updated_at
 		FROM media_sources
 		WHERE virtual_item_id = ?
 		ORDER BY height DESC, bitrate DESC, updated_at DESC`, virtualItemID)
@@ -644,13 +644,15 @@ func (s *Store) ListMediaSourcesByVirtualItemID(ctx context.Context, virtualItem
 	out := make([]MediaSourceRecord, 0)
 	for rows.Next() {
 		var ms MediaSourceRecord
+		var directPlay int
 		if err := rows.Scan(
 			&ms.ID, &ms.VirtualItemID, &ms.UpstreamID, &ms.UpstreamItemID, &ms.UpstreamMediaSourceID,
 			&ms.Container, &ms.Protocol, &ms.Bitrate, &ms.SizeBytes, &ms.Width, &ms.Height, &ms.VideoCodec,
-			&ms.HDRFormat, &ms.AudioCodec, &ms.SubtitleCount, &ms.EditionTag, &ms.RawSourceJSON, &ms.UpdatedAt,
+			&ms.HDRFormat, &ms.AudioCodec, &ms.AudioTracks, &ms.SubtitleCount, &directPlay, &ms.EditionTag, &ms.RawSourceJSON, &ms.UpdatedAt,
 		); err != nil {
 			return nil, err
 		}
+		ms.SupportsDirectPlay = directPlay != 0
 		out = append(out, ms)
 	}
 	return out, rows.Err()

@@ -109,6 +109,10 @@
         return { tone: 'amber', text: i18n.t('status.conditional') };
       case 'unsupported':
         return { tone: 'neutral', text: i18n.t('status.unsupported') };
+      case 'redirect_blocked':
+        return { tone: 'amber', text: i18n.t('transport.statusRedirectBlocked') };
+      case 'origin_direct':
+        return { tone: 'neutral', text: i18n.t('transport.statusOriginDirect') };
       case 'cdn_redirect':
         return { tone: 'emerald', text: 'CDN REDIRECT' };
       case 'direct':

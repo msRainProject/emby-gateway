@@ -9,6 +9,7 @@ import (
 	"net/http/cookiejar"
 	"net/url"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -17,8 +18,13 @@ import (
 )
 
 const (
-	probeRangeHeader    = "bytes=0-65535"
-	probeRangeReadLimit = 65536
+	probeRangeHeader         = "bytes=0-65535"
+	probeRangeReadLimit      = 65536
+	probeItemPageLimit       = "8"
+	probeItemPages           = 2
+	probePlaybackItemTimeout = 6 * time.Second
+	probeSystemInfoTimeout   = 3 * time.Second
+	probeMaxPlaybackAttempts = 6
 )
 
 // ProbeOptions customizes a controlled diagnostic transport probe against an upstream Emby server.
@@ -27,6 +33,11 @@ type ProbeOptions struct {
 	ItemTitle     string
 	ClientUA      string
 	PersistResult bool
+}
+
+type probeItem struct {
+	id    string
+	title string
 }
 
 // ProbeHop describes one sanitized redirect hop observed during a transport diagnostic probe.
@@ -48,8 +59,8 @@ type ProbeHop struct {
 type DiagnosticReport struct {
 	UpstreamID           string     `json:"upstream_id"`
 	UpstreamName         string     `json:"upstream_name"`
-	Status               string     `json:"status"` // supported | unsupported | conditional | unknown | failed
-	RecommendedMode      string     `json:"recommended_mode"` // auto | redirect | proxy
+	Status               string     `json:"status"`           // supported | unsupported | conditional | unknown | failed
+	RecommendedMode      string     `json:"recommended_mode"` // auto | redirect | direct | proxy
 	AuthOK               bool       `json:"auth_ok"`
 	PlaybackInfoOK       bool       `json:"playback_info_ok"`
 	TestedItemID         string     `json:"tested_item_id"`
@@ -85,6 +96,7 @@ type DiagnosticReport struct {
 // compatibility test against an authorized upstream Emby server, optionally persisting the
 // sanitized result into SQLite.
 func (m *Manager) ProbeUpstream(ctx context.Context, cc upstream.CallContext, opts ProbeOptions) (*DiagnosticReport, *storage.UpstreamTransportCheck, error) {
+	m.invalidateCompatCache(cc.Upstream.ID)
 	now := time.Now().UTC()
 	ttl := m.cfg.CheckCacheTTL
 	if ttl <= 0 {
@@ -103,97 +115,102 @@ func (m *Manager) ProbeUpstream(ctx context.Context, cc upstream.CallContext, op
 	}
 
 	probeTimeout := m.cfg.ProbeTimeout
-	if probeTimeout <= 0 {
-		probeTimeout = 12 * time.Second
+	if probeTimeout < 20*time.Second {
+		probeTimeout = 20 * time.Second
 	}
 	probeCtx, cancel := context.WithTimeout(ctx, probeTimeout)
 	defer cancel()
 
-	// Stage 1: Verify auth & pick a real accessible playable item.
-	if _, err := m.upClient.GetSystemInfo(probeCtx, cc); err != nil {
-		report.FailureReason = fmt.Sprintf("upstream auth/system check failed: %s", upstream.CategoryOf(err))
-		report.FallbackReason = "upstream unreachable or unauthorized"
+	// Stage 1: Reachability is optional. GET /System/Info 5xx/invalid JSON is common on
+	// custom gateways (emos) that still play and 302/307 correctly. Hard-fail only on auth.
+	sysCtx, sysCancel := context.WithTimeout(probeCtx, probeSystemInfoTimeout)
+	_, sysErr := m.upClient.GetSystemInfo(sysCtx, cc)
+	sysCancel()
+	if sysErr != nil && isHardAuthFailure(sysErr) {
+		report.FailureReason = fmt.Sprintf("upstream auth/system check failed: %s", upstream.CategoryOf(sysErr))
+		report.FallbackReason = sysErr.Error()
 		return m.finishProbe(ctx, report, opts.PersistResult)
 	}
-	report.AuthOK = true
-
-	type probeItem struct {
-		id    string
-		title string
-	}
-	var candidateItems []probeItem
-	if id := strings.TrimSpace(opts.ItemID); id != "" {
-		candidateItems = append(candidateItems, probeItem{id: id, title: strings.TrimSpace(opts.ItemTitle)})
-	} else {
-		itemsRes, err := m.upClient.GetItems(probeCtx, cc, true, url.Values{
-			"Recursive":        {"true"},
-			"IncludeItemTypes": {"Movie,Episode"},
-			"Limit":            {"8"},
-			"SortBy":           {"DateCreated"},
-			"SortOrder":        {"Descending"},
-		})
-		if err != nil {
-			report.FailureReason = fmt.Sprintf("list playable items failed: %s", upstream.CategoryOf(err))
-			report.FallbackReason = "cannot locate playable item for transport test"
-			return m.finishProbe(ctx, report, opts.PersistResult)
-		}
-		if rawItems, ok := itemsRes["Items"].([]any); ok {
-			for _, elem := range rawItems {
-				im, ok := elem.(map[string]any)
-				if !ok {
-					continue
-				}
-				if id := strVal(im["Id"]); id != "" {
-					candidateItems = append(candidateItems, probeItem{id: id, title: strVal(im["Name"])})
-				}
-			}
-		}
-	}
-	if len(candidateItems) == 0 {
-		report.Status = StatusUnknown
-		report.FailureReason = "no accessible Movie or Episode found on upstream"
-		report.FallbackReason = "no playable item available for verification"
-		return m.finishProbe(ctx, report, opts.PersistResult)
+	if sysErr == nil {
+		report.AuthOK = true
 	}
 
-	// Stage 2: Request real PlaybackInfo, advancing past placeholder items that have zero MediaSources.
+	seen := map[string]struct{}{}
+	var (
+		itemID     string
+		itemTitle  string
+		rawSources []any
+		lastPBErr  error
+	)
 	pbBody := []byte(`{"IsPlayback":true,"AutoOpenLiveStream":false,"EnableDirectPlay":true,"EnableDirectStream":true,"DeviceProfile":{"MaxStreamingBitrate":120000000,"DirectPlayProfiles":[{"Type":"Video"}]}}`)
 	pbQuery := url.Values{
 		"IsPlayback":         {"true"},
 		"EnableDirectPlay":   {"true"},
 		"EnableDirectStream": {"true"},
 	}
-	var (
-		itemID     string
-		itemTitle  string
-		pbResp     map[string]any
-		rawSources []any
-		lastPBErr  error
-	)
-	for _, ci := range candidateItems {
-		itemID = ci.id
-		itemTitle = ci.title
-		respPB, err := m.upClient.GetPlaybackInfo(probeCtx, cc, ci.id, pbQuery, pbBody)
+	pick := func(items []probeItem) bool {
+		hit, srcs, err, ok := m.tryPlaybackItems(probeCtx, cc, items, pbQuery, pbBody)
+		if hit.id != "" {
+			itemID, itemTitle = hit.id, hit.title
+		}
 		if err != nil {
 			lastPBErr = err
-			continue
 		}
-		srcs, _ := respPB["MediaSources"].([]any)
-		if len(srcs) == 0 {
+		if ok {
+			rawSources = srcs
 			lastPBErr = nil
-			continue
 		}
-		pbResp = respPB
-		rawSources = srcs
-		lastPBErr = nil
-		break
+		return ok
 	}
+
+	// Prefer an item that already played so we skip Recursive GetItems (emos plugin
+	// libraries make DateCreated listings hang past the probe budget).
+	if strings.TrimSpace(opts.ItemID) == "" && m.store != nil {
+		if id, title := m.store.LatestUpstreamPlaybackItem(probeCtx, cc.Upstream.ID); id != "" {
+			seen[id] = struct{}{}
+			_ = pick([]probeItem{{id: id, title: title}})
+		}
+	}
+
+	if len(rawSources) == 0 {
+		candidateItems, listErr := m.collectProbeItems(probeCtx, cc, opts, "DateCreated", "Descending", seen, 0)
+		if listErr != nil && len(seen) == 0 {
+			report.FailureReason = fmt.Sprintf("list playable items failed: %s", upstream.CategoryOf(listErr))
+			report.FallbackReason = listErr.Error()
+			return m.finishProbe(ctx, report, opts.PersistResult)
+		}
+		report.AuthOK = true
+		if listErr == nil && !pick(candidateItems) && strings.TrimSpace(opts.ItemID) == "" {
+			pageSize, _ := strconv.Atoi(probeItemPageLimit)
+			if pageSize <= 0 {
+				pageSize = 8
+			}
+			for page := 1; page < probeItemPages && len(rawSources) == 0 && probeCtx.Err() == nil; page++ {
+				more, moreErr := m.collectProbeItems(probeCtx, cc, ProbeOptions{}, "DateCreated", "Descending", seen, page*pageSize)
+				if moreErr != nil || len(more) == 0 {
+					break
+				}
+				if pick(more) {
+					break
+				}
+			}
+			if len(rawSources) == 0 && probeCtx.Err() == nil {
+				if extra, extraErr := m.collectProbeItems(probeCtx, cc, ProbeOptions{}, "Random", "", seen, 0); extraErr == nil && len(extra) > 0 {
+					_ = pick(extra)
+				}
+			}
+		} else if listErr != nil && lastPBErr == nil {
+			lastPBErr = listErr
+		}
+	}
+	report.AuthOK = true
 	report.TestedItemID = itemID
 	report.TestedItemTitle = itemTitle
 	if len(rawSources) == 0 {
+		report.Status = StatusUnknown
 		if lastPBErr != nil {
 			report.FailureReason = fmt.Sprintf("PlaybackInfo failed: %s", upstream.CategoryOf(lastPBErr))
-			report.FallbackReason = "PlaybackInfo request failed"
+			report.FallbackReason = lastPBErr.Error()
 		} else {
 			report.FailureReason = "PlaybackInfo returned zero MediaSources"
 			report.FallbackReason = "no media source returned by upstream"
@@ -236,7 +253,7 @@ func (m *Manager) ProbeUpstream(ctx context.Context, cc upstream.CallContext, op
 	probeSess := &storage.PlaybackSession{
 		UpstreamItemID:        itemID,
 		UpstreamMediaSourceID: msID,
-		UpstreamPlaySessionID: strVal(pbResp["PlaySessionId"]),
+		UpstreamPlaySessionID: "",
 		StreamContainer:       container,
 	}
 	candidates := buildStreamCandidateURLs(probeSess, cc.Upstream.BaseURL, rawDirectStream, container, nil)
@@ -265,12 +282,47 @@ func (m *Manager) ProbeUpstream(ctx context.Context, cc upstream.CallContext, op
 		maxBytes = probeRangeReadLimit
 	}
 
-	// Pick first reachable candidate (retrying 404/405 and intermediate 403s across standard Emby stream paths).
+	allowTokenRedirect := CanAllowTokenRedirect(cc.Upstream, cc.Account)
+	// Pick first reachable candidate. Unsafe PlaybackInfo DirectStreamUrl (token in query)
+	// is recorded then skipped so /Videos/stream* can still 302 to a client-safe CDN.
 	var startErr error
 	for idx, c := range candidates {
 		cand = c
 		if !c.SameOrigin {
-			break
+			assessment := InspectRedirectURLWithOptions(originURL, c.URL, false, cc.AccessToken, cc.Password, extraHeaders, false, allowTokenRedirect)
+			if assessment.Safe {
+				if ssrfErr := m.checkClientRedirectHostSSRF(probeCtx, cc.Upstream, c.URL.Hostname()); ssrfErr != nil {
+					assessment.Safe = false
+					assessment.Reason = "redirect host failed public SSRF check"
+				}
+			}
+			directNote := "PlaybackInfo DirectStreamUrl"
+			if !assessment.Safe && assessment.Reason != "" {
+				directNote += ": " + assessment.Reason
+			}
+			report.Hops = append(report.Hops, ProbeHop{
+				Hop:           len(report.Hops) + 1,
+				StatusCode:    http.StatusFound,
+				TargetScheme:  c.URL.Scheme,
+				TargetHost:    c.URL.Host,
+				TargetPath:    SanitizePathForDiagnostics(c.URL.Path, assessment.ContainsLongTermCred, cc.AccessToken, cc.Password),
+				QueryKeys:     sortedQueryKeys(c.URL),
+				SameOrigin:    false,
+				SafeForClient: assessment.Safe,
+				Note:          directNote,
+			})
+			if assessment.Safe {
+				report.HasCDNRedirect = true
+				report.ContainsLongTermCred = assessment.ContainsLongTermCred
+				report.RequiresAuthHeader = assessment.RequiresAuthHeader
+				m.verifyDirectRangeTarget(probeCtx, cc, c.URL, opts.ClientUA, maxBytes, report)
+				if allowTokenRedirect && report.ContainsLongTermCred &&
+					(report.Status == StatusSupported || report.Status == StatusConditional) {
+					m.checkProbeForeignAuthHeaderCompat(probeCtx, cc, originURL, c.URL, opts.ClientUA, report)
+				}
+				return m.finishProbe(ctx, report, opts.PersistResult)
+			}
+			continue
 		}
 		r, _, err := m.upClient.DoStreamHop(probeCtx, cc, http.MethodGet, c.URL, true, probeHeaders, jar)
 		if err != nil {
@@ -289,45 +341,12 @@ func (m *Manager) ProbeUpstream(ctx context.Context, cc upstream.CallContext, op
 		break
 	}
 
-	if resp == nil && cand.SameOrigin {
+	if resp == nil {
 		if startErr != nil {
 			report.FailureReason = fmt.Sprintf("initial stream probe failed: %s", upstream.CategoryOf(startErr))
 			report.FallbackReason = startErr.Error()
 		} else {
 			report.FailureReason = "initial stream probe returned no response"
-		}
-		return m.finishProbe(ctx, report, opts.PersistResult)
-	}
-
-	// Case 3A: PlaybackInfo directly provided a cross-origin URL.
-	if !cand.SameOrigin {
-		report.HasCDNRedirect = true
-		assessment := InspectRedirectURL(originURL, cand.URL, false, cc.AccessToken, cc.Password, extraHeaders, false)
-		report.ContainsLongTermCred = assessment.ContainsLongTermCred
-		report.RequiresAuthHeader = assessment.RequiresAuthHeader
-		if assessment.Safe {
-			if ssrfErr := m.checkClientRedirectHostSSRF(probeCtx, cc.Upstream, cand.URL.Hostname()); ssrfErr != nil {
-				assessment.Safe = false
-				assessment.Reason = "redirect host failed public SSRF check"
-			}
-		}
-		report.Hops = append(report.Hops, ProbeHop{
-			Hop:           1,
-			StatusCode:    http.StatusFound,
-			TargetScheme:  cand.URL.Scheme,
-			TargetHost:    cand.URL.Host,
-			TargetPath:    SanitizePathForDiagnostics(cand.URL.Path, assessment.ContainsLongTermCred, cc.AccessToken, cc.Password),
-			QueryKeys:     sortedQueryKeys(cand.URL),
-			SameOrigin:    false,
-			SafeForClient: assessment.Safe,
-			Note:          "PlaybackInfo DirectStreamUrl",
-		})
-		if assessment.Safe {
-			m.verifyDirectRangeTarget(probeCtx, cc, cand.URL, opts.ClientUA, maxBytes, report)
-		} else {
-			report.Status = StatusUnsupported
-			report.RecommendedMode = PolicyProxy
-			report.FallbackReason = assessment.Reason
 		}
 		return m.finishProbe(ctx, report, opts.PersistResult)
 	}
@@ -394,7 +413,7 @@ func (m *Manager) ProbeUpstream(ctx context.Context, cc upstream.CallContext, op
 			if !nextSameOrig {
 				report.HasCDNRedirect = true
 			}
-			assessment := InspectRedirectURL(originURL, nextURL, nextSameOrig, cc.AccessToken, cc.Password, extraHeaders, originSetCookie)
+			assessment := InspectRedirectURLWithOptions(originURL, nextURL, nextSameOrig, cc.AccessToken, cc.Password, extraHeaders, originSetCookie, allowTokenRedirect)
 			if assessment.ContainsLongTermCred {
 				report.ContainsLongTermCred = true
 			}
@@ -423,16 +442,21 @@ func (m *Manager) ProbeUpstream(ctx context.Context, cc upstream.CallContext, op
 			})
 
 			if assessment.Safe {
+				report.FallbackReason = ""
 				safeDirectCandidate = nextURL
 				break
 			}
-			if nextSameOrig && !assessment.IsLoginRedirect {
+			// Follow internally (same-origin /play/video gates AND credentialed CDN hops).
+			// A later hop is often a short-lived signed URL the player CAN receive.
+			if !assessment.IsLoginRedirect {
+				if report.FallbackReason == "" {
+					report.FallbackReason = assessment.Reason
+				}
 				currURL = nextURL
-				currSameOrig = true
+				currSameOrig = nextSameOrig
 				continue
 			}
 
-			// Unsafe cross-origin redirect -> unsupported for direct redirect, recommend Proxy Pass.
 			report.Status = StatusUnsupported
 			report.RecommendedMode = PolicyProxy
 			report.FallbackReason = assessment.Reason
@@ -440,7 +464,6 @@ func (m *Manager) ProbeUpstream(ctx context.Context, cc upstream.CallContext, op
 		}
 
 		// Non-redirect response directly from upstream origin!
-		defer resp.Body.Close()
 		report.RangeStatusCode = resp.StatusCode
 		report.ContentRange = resp.Header.Get("Content-Range")
 		report.ContentLength = resp.Header.Get("Content-Length")
@@ -452,11 +475,106 @@ func (m *Manager) ProbeUpstream(ctx context.Context, cc upstream.CallContext, op
 			report.BytesRead = n
 			report.RangeSupported = resp.StatusCode == http.StatusPartialContent ||
 				strings.EqualFold(strings.TrimSpace(report.AcceptRanges), "bytes")
-			report.Status = StatusUnsupported
-			report.RecommendedMode = PolicyProxy
-			report.FallbackReason = fmt.Sprintf("upstream served media directly from origin (HTTP %d) without CDN/signed redirect", resp.StatusCode)
+			_ = resp.Body.Close()
+
+			if !currSameOrig {
+				report.Status = StatusUnsupported
+				report.RecommendedMode = PolicyProxy
+				if report.ContainsLongTermCred || report.HasCDNRedirect {
+					if report.FallbackReason == "" {
+						report.FallbackReason = "redirect target is not safe to hand to clients; media is reachable only via Proxy Pass"
+					}
+				} else {
+					report.FallbackReason = fmt.Sprintf("cross-origin hop served HTTP %d without a client-safe URL", resp.StatusCode)
+				}
+				return m.finishProbe(ctx, report, opts.PersistResult)
+			}
+
+			var probeTarget *url.URL
+			if allowTokenRedirect {
+				var buildReason string
+				probeTarget, buildReason = buildTokenOriginDirectURL(originURL, currURL, cc.AccessToken, cc.Password)
+				if probeTarget == nil {
+					report.Status = StatusUnsupported
+					report.RecommendedMode = PolicyProxy
+					report.FallbackReason = buildReason
+					return m.finishProbe(ctx, report, opts.PersistResult)
+				}
+				assessment := InspectRedirectURLWithOptions(originURL, probeTarget, true, cc.AccessToken, cc.Password, extraHeaders, false, true)
+				if assessment.ContainsLongTermCred {
+					report.ContainsLongTermCred = true
+				}
+				if !assessment.Safe {
+					report.Status = StatusUnsupported
+					report.RecommendedMode = PolicyProxy
+					report.FallbackReason = assessment.Reason
+					return m.finishProbe(ctx, report, opts.PersistResult)
+				}
+			} else {
+				probeTarget = StripClientUnsafeQuery(currURL, cc.AccessToken, cc.Password)
+				assessment := AssessOriginDirectHandoff(originURL, probeTarget, cc.AccessToken, cc.Password, extraHeaders)
+				if assessment.ContainsLongTermCred {
+					report.ContainsLongTermCred = true
+					report.Status = StatusUnsupported
+					report.RecommendedMode = PolicyProxy
+					report.FallbackReason = assessment.Reason
+					return m.finishProbe(ctx, report, opts.PersistResult)
+				}
+				if probeTarget == nil {
+					report.Status = StatusUnsupported
+					report.RecommendedMode = PolicyProxy
+					report.FallbackReason = "origin direct target URL is empty"
+					return m.finishProbe(ctx, report, opts.PersistResult)
+				}
+				if !assessment.Safe && !assessment.NeedsUnauthProbe {
+					report.Status = StatusUnsupported
+					report.RecommendedMode = PolicyProxy
+					report.FallbackReason = assessment.Reason
+					return m.finishProbe(ctx, report, opts.PersistResult)
+				}
+			}
+			if ssrfErr := m.checkClientRedirectHostSSRF(probeCtx, cc.Upstream, probeTarget.Hostname()); ssrfErr != nil {
+				report.Status = StatusUnsupported
+				report.RecommendedMode = PolicyProxy
+				report.FallbackReason = "origin direct target blocked by public SSRF policy"
+				return m.finishProbe(ctx, report, opts.PersistResult)
+			}
+
+			// verifyDirectRangeTarget uses sameOrigin=false (zero Emby auth headers) and caps
+			// the response body read to maxBytes (at most 64 KiB).
+			report.BytesRead = 0
+			m.verifyDirectRangeTarget(probeCtx, cc, probeTarget, opts.ClientUA, maxBytes, report)
+			if (report.RangeStatusCode == http.StatusPartialContent || report.RangeStatusCode == http.StatusOK) &&
+				(report.Status == StatusSupported || report.Status == StatusConditional) {
+				if allowTokenRedirect {
+					m.checkProbeForeignAuthHeaderCompat(probeCtx, cc, originURL, probeTarget, opts.ClientUA, report)
+					if report.Status != StatusConditional {
+						report.Status = StatusSupported
+						report.RecommendedMode = PolicyAuto
+						report.FallbackReason = ""
+					}
+				} else {
+					report.Status = StatusConditional
+					report.RecommendedMode = PolicyDirect
+					report.FallbackReason = fmt.Sprintf(
+						"unauthenticated origin Range request returned HTTP %d from Relay IP; client reachability is not verified",
+						report.RangeStatusCode,
+					)
+				}
+			} else if report.RangeStatusCode == http.StatusUnauthorized || report.RangeStatusCode == http.StatusForbidden {
+				report.Status = StatusUnsupported
+				report.RecommendedMode = PolicyProxy
+				report.RequiresAuthHeader = true
+				if allowTokenRedirect {
+					report.FailureReason = fmt.Sprintf("origin rejected headerless tokenized Range request (HTTP %d; requires auth headers or proxy pass)", report.RangeStatusCode)
+				} else {
+					report.FailureReason = fmt.Sprintf("origin requires authentication (unauthenticated Range returned HTTP %d)", report.RangeStatusCode)
+				}
+				report.FallbackReason = report.FailureReason
+			}
 		} else {
 			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxDrainBytes))
+			_ = resp.Body.Close()
 			report.Status = StatusFailed
 			report.RecommendedMode = PolicyProxy
 			report.FailureReason = fmt.Sprintf("upstream stream returned HTTP %d", resp.StatusCode)
@@ -472,8 +590,57 @@ func (m *Manager) ProbeUpstream(ctx context.Context, cc upstream.CallContext, op
 
 	if safeDirectCandidate != nil {
 		m.verifyDirectRangeTarget(probeCtx, cc, safeDirectCandidate, opts.ClientUA, maxBytes, report)
+		if allowTokenRedirect && report.ContainsLongTermCred &&
+			(report.Status == StatusSupported || report.Status == StatusConditional) {
+			m.checkProbeForeignAuthHeaderCompat(probeCtx, cc, originURL, safeDirectCandidate, opts.ClientUA, report)
+		}
 	}
 	return m.finishProbe(ctx, report, opts.PersistResult)
+}
+
+// checkProbeForeignAuthHeaderCompat tests whether a token-carrying redirect target still serves
+// media when an Emby player forwards Relay's X-Emby-Token / X-Emby-Authorization headers across
+// an HTTP 302 redirect (simulated using a synthetic non-secret token). If the target rejects
+// forwarded auth headers with 401/403, the report is honestly downgraded to StatusConditional so
+// operators see why header-auth players (e.g. SenPlayer/mpv/FFmpeg) will auto-fallback to Proxy.
+func (m *Manager) checkProbeForeignAuthHeaderCompat(
+	ctx context.Context,
+	cc upstream.CallContext,
+	originURL *url.URL,
+	target *url.URL,
+	clientUA string,
+	report *DiagnosticReport,
+) {
+	if target == nil || report == nil {
+		return
+	}
+	for _, hdrs := range [][]string{
+		{"X-Emby-Token"},
+		{"X-Emby-Authorization"},
+	} {
+		ok, statusCode, _, _ := m.probeRedirectTargetCompat(
+			ctx,
+			cc,
+			originURL,
+			target,
+			"bytes=0-1023",
+			redirectCompatProbeMaxBytes,
+			clientUA,
+			hdrs,
+			true,
+		)
+		if !ok && (statusCode == http.StatusUnauthorized || statusCode == http.StatusForbidden) {
+			report.Status = StatusConditional
+			report.RecommendedMode = PolicyAuto
+			report.FallbackReason = fmt.Sprintf(
+				"tokenized direct URL works without auth headers (HTTP %d), but rejects forwarded client %s header (HTTP %d); Smart Auto redirects query-auth players and falls back to Proxy Pass for header-auth players",
+				report.RangeStatusCode,
+				hdrs[0],
+				statusCode,
+			)
+			return
+		}
+	}
 }
 
 // verifyDirectRangeTarget tests the candidate redirect URL with ZERO Emby auth headers and ZERO
@@ -528,7 +695,7 @@ func (m *Manager) verifyDirectRangeTarget(
 				report.FailureReason = ErrRedirectLoop.Error()
 				return
 			}
-			nextAssessment := InspectRedirectURL(curr, next, false, cc.AccessToken, cc.Password, nil, false)
+			nextAssessment := InspectRedirectURLWithOptions(curr, next, false, cc.AccessToken, cc.Password, nil, false, CanAllowTokenRedirect(cc.Upstream, cc.Account))
 			if !nextAssessment.Safe {
 				if nextAssessment.ContainsLongTermCred {
 					report.ContainsLongTermCred = true
@@ -701,4 +868,125 @@ func strVal(v any) string {
 		return s
 	}
 	return fmt.Sprint(v)
+}
+
+func (m *Manager) collectProbeItems(
+	ctx context.Context,
+	cc upstream.CallContext,
+	opts ProbeOptions,
+	sortBy, sortOrder string,
+	seen map[string]struct{},
+	startIndex int,
+) ([]probeItem, error) {
+	if id := strings.TrimSpace(opts.ItemID); id != "" {
+		return []probeItem{{id: id, title: strings.TrimSpace(opts.ItemTitle)}}, nil
+	}
+	if seen == nil {
+		seen = map[string]struct{}{}
+	}
+	if startIndex < 0 {
+		startIndex = 0
+	}
+	q := url.Values{
+		"Recursive":            {"true"},
+		"IncludeItemTypes":     {"Movie,Episode"},
+		"Limit":                {probeItemPageLimit},
+		"SortBy":               {sortBy},
+		"StartIndex":           {strconv.Itoa(startIndex)},
+		"Fields":               {"RunTimeTicks,Type"},
+		"ExcludeLocationTypes": {"Virtual"},
+	}
+	if strings.TrimSpace(sortOrder) != "" {
+		q.Set("SortOrder", sortOrder)
+	}
+	itemsRes, err := m.upClient.GetItems(ctx, cc, true, q)
+	if err != nil {
+		return nil, err
+	}
+	rawItems, _ := itemsRes["Items"].([]any)
+	out := make([]probeItem, 0, len(rawItems))
+	for _, elem := range rawItems {
+		im, ok := elem.(map[string]any)
+		if !ok {
+			continue
+		}
+		id := strVal(im["Id"])
+		if id == "" {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		if ticks, hasTicks := jsonInt64(im["RunTimeTicks"]); hasTicks && ticks <= 0 {
+			continue
+		}
+		seen[id] = struct{}{}
+		out = append(out, probeItem{id: id, title: strVal(im["Name"])})
+	}
+	return out, nil
+}
+
+func (m *Manager) tryPlaybackItems(
+	ctx context.Context,
+	cc upstream.CallContext,
+	items []probeItem,
+	pbQuery url.Values,
+	pbBody []byte,
+) (last probeItem, sources []any, lastErr error, ok bool) {
+	attempts := 0
+	for _, ci := range items {
+		if ctx.Err() != nil {
+			if lastErr == nil {
+				lastErr = ctx.Err()
+			}
+			return last, nil, lastErr, false
+		}
+		if attempts >= probeMaxPlaybackAttempts {
+			break
+		}
+		attempts++
+		last = ci
+		itemCtx, cancel := context.WithTimeout(ctx, probePlaybackItemTimeout)
+		respPB, err := m.upClient.GetPlaybackInfo(itemCtx, cc, ci.id, pbQuery, pbBody)
+		cancel()
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		srcs, _ := respPB["MediaSources"].([]any)
+		if len(srcs) == 0 {
+			lastErr = nil
+			continue
+		}
+		return ci, srcs, nil, true
+	}
+	return last, nil, lastErr, false
+}
+
+func isHardAuthFailure(err error) bool {
+	switch upstream.CategoryOf(err) {
+	case upstream.CategoryAuthFailed, upstream.CategoryTokenExpired, upstream.CategoryDeviceUnauthorized:
+		return true
+	default:
+		return false
+	}
+}
+
+func jsonInt64(v any) (int64, bool) {
+	switch n := v.(type) {
+	case float64:
+		return int64(n), true
+	case int64:
+		return n, true
+	case int:
+		return int64(n), true
+	case json.Number:
+		i, err := n.Int64()
+		return i, err == nil
+	case string:
+		i, err := strconv.ParseInt(strings.TrimSpace(n), 10, 64)
+		return i, err == nil
+	default:
+		return 0, false
+	}
 }

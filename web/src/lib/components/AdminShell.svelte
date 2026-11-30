@@ -3,7 +3,6 @@
   import {
     Activity,
     LayoutDashboard,
-    Library,
     LogOut,
     ScrollText,
     Server,
@@ -28,7 +27,6 @@
   }[] = [
     { href: '/admin', labelKey: 'nav.overview', shortKey: 'nav.overviewShort', icon: LayoutDashboard, exact: true },
     { href: '/admin/upstreams', labelKey: 'nav.upstreams', shortKey: 'nav.upstreamsShort', icon: Server, exact: false },
-    { href: '/admin/libraries', labelKey: 'nav.libraries', shortKey: 'nav.librariesShort', icon: Library, exact: false },
     { href: '/admin/users', labelKey: 'nav.users', shortKey: 'nav.usersShort', icon: Users, exact: false },
     { href: '/admin/sessions', labelKey: 'nav.sessions', shortKey: 'nav.sessionsShort', icon: Activity, exact: false },
     { href: '/admin/logs', labelKey: 'nav.logs', shortKey: 'nav.logsShort', icon: ScrollText, exact: false },
@@ -175,7 +173,7 @@
     class="fixed inset-x-3 bottom-3 z-30 lg:hidden"
     style="padding-bottom: env(safe-area-inset-bottom, 0px);"
   >
-    <div class="glass-surface grid grid-cols-7 items-center rounded-2xl p-1">
+    <div class="glass-surface grid grid-cols-6 items-center rounded-2xl p-1">
       {#each navItems as item (item.href)}
         {@const active = isActive(item.href, item.exact, $page.url.pathname)}
         {@const Icon = item.icon}

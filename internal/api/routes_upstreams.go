@@ -53,6 +53,9 @@ type upstreamPayload struct {
 	BaseURL             string                  `json:"base_url"`
 	Enabled             *bool                   `json:"enabled"`
 	Priority            *int                    `json:"priority"`
+	PrimaryCatalog      *bool                   `json:"primary_catalog"`
+	SearchEnabled       *bool                   `json:"search_enabled"`
+	PlaybackEnabled     *bool                   `json:"playback_enabled"`
 	ClientIPMode        string                  `json:"client_ip_mode"`
 	ForwardRealIP       *bool                   `json:"forward_real_ip"`
 	AllowPrivateCIDRs   []string                `json:"allow_private_cidrs"`
@@ -67,8 +70,15 @@ type upstreamPayload struct {
 	MaxOnlineDevices    *int                    `json:"max_online_devices"`
 	TransportMode       *string                 `json:"transport_mode"`
 	AllowDirectRedirect *bool                   `json:"allow_direct_redirect"`
+	AllowTokenRedirect  *bool                   `json:"allow_token_redirect"`
 	Account             *upstreamAccountPayload `json:"account"`
 	InitialAccount      *upstreamAccountPayload `json:"initial_account"`
+}
+
+type upstreamRolesPayload struct {
+	PrimaryCatalog  *bool `json:"primary_catalog"`
+	SearchEnabled   *bool `json:"search_enabled"`
+	PlaybackEnabled *bool `json:"playback_enabled"`
 }
 
 type upstreamAccountPayload struct {
@@ -172,10 +182,13 @@ func (h *Handler) handleCreateUpstream(w http.ResponseWriter, r *http.Request) {
 	h.recordAudit(r.Context(), "upstream_api", "info", actorID, up.ID, ipInfo.ClientRealIP, "upstream.create",
 		fmt.Sprintf("Created upstream %q", up.Name),
 		map[string]any{
-			"name":           up.Name,
-			"base_url":       up.BaseURL,
-			"client_ip_mode": up.ClientIPMode,
-			"has_account":    accModel != nil,
+			"name":             up.Name,
+			"base_url":         up.BaseURL,
+			"client_ip_mode":   up.ClientIPMode,
+			"primary_catalog":  up.PrimaryCatalog,
+			"search_enabled":   up.SearchEnabled,
+			"playback_enabled": up.PlaybackEnabled,
+			"has_account":      accModel != nil,
 		},
 	)
 
@@ -185,6 +198,7 @@ func (h *Handler) handleCreateUpstream(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "internal_error", "failed to load created upstream")
 		return
 	}
+	h.invalidateFederationCache()
 	writeJSON(w, http.StatusCreated, item)
 }
 
@@ -244,6 +258,9 @@ func (h *Handler) handleUpdateUpstream(w http.ResponseWriter, r *http.Request) {
 			"name":              updated.Name,
 			"base_url":          updated.BaseURL,
 			"enabled":           updated.Enabled,
+			"primary_catalog":   updated.PrimaryCatalog,
+			"search_enabled":    updated.SearchEnabled,
+			"playback_enabled":  updated.PlaybackEnabled,
 			"client_ip_mode":    updated.ClientIPMode,
 			"ip_forward_status": updated.IPForwardStatus,
 		},
@@ -265,6 +282,68 @@ func (h *Handler) handleUpdateUpstream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	h.invalidateFederationCache()
+	writeJSON(w, http.StatusOK, item)
+}
+
+func (h *Handler) handleUpdateUpstreamRoles(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(chi.URLParam(r, "id"))
+	if id == "" {
+		writeError(w, http.StatusBadRequest, "invalid_id", "upstream id is required")
+		return
+	}
+
+	var req upstreamRolesPayload
+	if err := decodeJSON(w, r, &req); err != nil {
+		return
+	}
+
+	updated, err := h.deps.Store.UpdateUpstreamRoles(r.Context(), id, req.PrimaryCatalog, req.SearchEnabled, req.PlaybackEnabled)
+	if err != nil {
+		if errors.Is(err, storage.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "not_found", "upstream not found")
+			return
+		}
+		h.deps.Logger.Error("update upstream roles failed", "upstream_id", id, "err", err)
+		writeError(w, http.StatusInternalServerError, "internal_error", "failed to update upstream roles")
+		return
+	}
+
+	// Switching Primary Catalog or search/playback participation must invalidate cached views/search
+	// cleanly while preserving persistent item_mappings, favorites, and playback_history.
+	h.invalidateFederationCache()
+
+	ac, _ := authFromContext(r.Context())
+	actorID := ""
+	if ac.User != nil {
+		actorID = ac.User.ID
+	}
+	ipInfo := h.resolveClientIP(r)
+	h.recordAudit(r.Context(), "upstream_api", "info", actorID, updated.ID, ipInfo.ClientRealIP, "upstream.roles.update",
+		fmt.Sprintf("Updated roles for upstream %q (primary_catalog=%v, search_enabled=%v, playback_enabled=%v)",
+			updated.Name, updated.PrimaryCatalog, updated.SearchEnabled, updated.PlaybackEnabled),
+		map[string]any{
+			"name":             updated.Name,
+			"primary_catalog":  updated.PrimaryCatalog,
+			"search_enabled":   updated.SearchEnabled,
+			"playback_enabled": updated.PlaybackEnabled,
+		},
+	)
+
+	activeCount := 0
+	if sessions, err := h.deps.Store.ListPlaybackSessions(r.Context(), true, "", 0); err == nil {
+		for _, s := range sessions {
+			if s.UpstreamID == updated.ID {
+				activeCount++
+			}
+		}
+	}
+
+	item, err := h.buildUpstreamListItem(r.Context(), *updated, activeCount)
+	if err != nil {
+		h.deps.Logger.Error("reload updated upstream roles failed", "upstream_id", updated.ID, "err", err)
+		writeError(w, http.StatusInternalServerError, "internal_error", "failed to load updated upstream")
+		return
+	}
 	writeJSON(w, http.StatusOK, item)
 }
 
@@ -449,6 +528,7 @@ func (h *Handler) handleSaveUpstreamAccount(w http.ResponseWriter, r *http.Reque
 			},
 		)
 
+		h.invalidateFederationCache()
 		writeJSON(w, http.StatusOK, toUpstreamAccountView(*refreshed, cred.EncryptedPassword != "", cred.EncryptedAccessToken != ""))
 		return
 	}
@@ -476,6 +556,7 @@ func (h *Handler) handleSaveUpstreamAccount(w http.ResponseWriter, r *http.Reque
 		},
 	)
 
+	h.invalidateFederationCache()
 	writeJSON(w, http.StatusCreated, toUpstreamAccountView(*accModel, plainPassword != "", plainToken != ""))
 }
 
@@ -602,6 +683,7 @@ func (h *Handler) handleTestUpstream(w http.ResponseWriter, r *http.Request) {
 	health := &storage.UpstreamHealth{
 		UpstreamID:       up.ID,
 		LatencyMS:        int(report.LatencyMS),
+		APILatencyMS:     int(report.LatencyMS),
 		LastCheckAt:      &now,
 		LastErrorCode:    report.ErrorCategory,
 		LastErrorMessage: firstDiagnosticError(report),
@@ -812,6 +894,8 @@ func buildValidatedUpstream(req upstreamPayload, existing *storage.Upstream) (*s
 	} else {
 		up.Enabled = true
 		up.Priority = 100
+		up.SearchEnabled = true
+		up.PlaybackEnabled = true
 		up.ConnectTimeoutMS = 10000
 		up.RequestTimeoutMS = 30000
 		up.RateLimitRPS = 20
@@ -833,10 +917,22 @@ func buildValidatedUpstream(req upstreamPayload, existing *storage.Upstream) (*s
 	if req.Priority != nil {
 		up.Priority = *req.Priority
 	}
+	if req.PrimaryCatalog != nil || req.SearchEnabled != nil || req.PlaybackEnabled != nil {
+		up.RolesExplicit = true
+	}
+	if req.PrimaryCatalog != nil {
+		up.PrimaryCatalog = *req.PrimaryCatalog
+	}
+	if req.SearchEnabled != nil {
+		up.SearchEnabled = *req.SearchEnabled
+	}
+	if req.PlaybackEnabled != nil {
+		up.PlaybackEnabled = *req.PlaybackEnabled
+	}
 	if req.TransportMode != nil {
 		norm, ok := transport.NormalizePolicyMode(*req.TransportMode, true)
 		if !ok {
-			return nil, errors.New("transport_mode must be inherit, auto, redirect, or proxy")
+			return nil, errors.New("transport_mode must be inherit, auto, redirect, direct, or proxy (relay)")
 		}
 		up.TransportMode = norm
 	} else if up.TransportMode == "" {
@@ -844,6 +940,9 @@ func buildValidatedUpstream(req upstreamPayload, existing *storage.Upstream) (*s
 	}
 	if req.AllowDirectRedirect != nil {
 		up.AllowDirectRedirect = *req.AllowDirectRedirect
+	}
+	if req.AllowTokenRedirect != nil {
+		up.AllowTokenRedirect = *req.AllowTokenRedirect
 	}
 	up.ClientIPMode = ipMode
 	up.ForwardRealIP = forwardRealIP

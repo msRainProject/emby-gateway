@@ -26,6 +26,12 @@ func isDeduplicableMediaType(itemType string) bool {
 // normalized title+year+runtime) so duplicate copies across upstreams share one persistent
 // VirtualItemID while low-confidence or distinct editions stay separate.
 func (s *Store) ResolveOrCreateVirtualItem(ctx context.Context, upstreamID, upstreamItemID, upstreamLibraryID string, vi *VirtualItem) (string, error) {
+	return s.ResolveOrCreateVirtualItemWithDedup(ctx, upstreamID, upstreamItemID, upstreamLibraryID, vi, true)
+}
+
+// ResolveOrCreateVirtualItemWithDedup behaves like ResolveOrCreateVirtualItem, allowing callers
+// (such as federated search with deduplication disabled) to opt out of cross-upstream merging.
+func (s *Store) ResolveOrCreateVirtualItemWithDedup(ctx context.Context, upstreamID, upstreamItemID, upstreamLibraryID string, vi *VirtualItem, allowDedup bool) (string, error) {
 	now := time.Now().UTC()
 	tx, err := s.writer.BeginTx(ctx, nil)
 	if err != nil {
@@ -52,7 +58,7 @@ func (s *Store) ResolveOrCreateVirtualItem(ctx context.Context, upstreamID, upst
 	}
 
 	// Attempt conservative cross-upstream deduplication for core media types.
-	if vi != nil && isDeduplicableMediaType(vi.ItemType) {
+	if allowDedup && vi != nil && isDeduplicableMediaType(vi.ItemType) {
 		matchedVID, matchRes, matchErr := findCrossUpstreamMatchTx(ctx, tx, upstreamID, vi)
 		if matchErr != nil {
 			return "", matchErr
@@ -118,9 +124,9 @@ func (s *Store) ResolveOrCreateVirtualItem(ctx context.Context, upstreamID, upst
 		if vi.ImageTagsJSON != "" {
 			imgTagsJSON = vi.ImageTagsJSON
 		}
-		tmdb = vi.TMDBID
-		imdb = vi.IMDbID
-		tvdb = vi.TVDBID
+		tmdb = CleanProviderID(vi.TMDBID)
+		imdb = CleanProviderID(vi.IMDbID)
+		tvdb = CleanProviderID(vi.TVDBID)
 		parentVID = vi.ParentVirtualID
 		seriesVID = vi.SeriesVirtualID
 		seasonVID = vi.SeasonVirtualID
@@ -161,12 +167,158 @@ func (s *Store) ResolveOrCreateVirtualItem(ctx context.Context, upstreamID, upst
 		now, now, now,
 	)
 	if err != nil {
+		// Handle concurrent first-time insert race cleanly by re-reading the winning mapping.
+		_ = tx.Rollback()
+		var winnerVID string
+		if lookupErr := s.reader.QueryRowContext(ctx, `
+			SELECT virtual_item_id FROM item_mappings WHERE upstream_id = ? AND upstream_item_id = ?`,
+			upstreamID, upstreamItemID).Scan(&winnerVID); lookupErr == nil && winnerVID != "" {
+			return winnerVID, nil
+		}
 		return "", err
 	}
 	if err := tx.Commit(); err != nil {
 		return "", err
 	}
 	return vid, nil
+}
+
+// LookupVirtualItemByUpstream returns the existing persisted VirtualItem and ItemMapping for
+// (upstreamID, upstreamItemID), or ErrNotFound if not yet mapped.
+func (s *Store) LookupVirtualItemByUpstream(ctx context.Context, upstreamID, upstreamItemID string) (*VirtualItem, *ItemMapping, error) {
+	var (
+		vi         VirtualItem
+		m          ItemMapping
+		manual     int
+		lastSynced sql.NullTime
+	)
+	err := s.reader.QueryRowContext(ctx, `
+		SELECT
+			vi.id, vi.item_type, vi.media_type, vi.title, vi.original_title, vi.sort_name, vi.production_year, vi.runtime_ticks,
+			vi.date_created, vi.premiere_date, vi.community_rating, vi.edition_tag, vi.overview, vi.image_tags_json,
+			vi.tmdb_id, vi.imdb_id, vi.tvdb_id, vi.parent_virtual_id, vi.series_virtual_id, vi.season_virtual_id,
+			vi.season_number, vi.episode_number, vi.metadata_json, vi.created_at, vi.updated_at,
+			im.id, im.virtual_item_id, im.upstream_id, im.upstream_item_id, im.upstream_library_id,
+			im.item_type, im.date_created, im.premiere_date, im.sort_name, im.image_tags_json,
+			im.match_confidence, im.match_method, im.manual_override, im.last_synced_at, im.created_at, im.updated_at
+		FROM item_mappings im
+		JOIN virtual_items vi ON vi.id = im.virtual_item_id
+		WHERE im.upstream_id = ? AND im.upstream_item_id = ?`,
+		upstreamID, upstreamItemID,
+	).Scan(
+		&vi.ID, &vi.ItemType, &vi.MediaType, &vi.Title, &vi.OriginalTitle, &vi.SortName, &vi.ProductionYear, &vi.RuntimeTicks,
+		&vi.DateCreated, &vi.PremiereDate, &vi.CommunityRating, &vi.EditionTag, &vi.Overview, &vi.ImageTagsJSON,
+		&vi.TMDBID, &vi.IMDbID, &vi.TVDBID, &vi.ParentVirtualID, &vi.SeriesVirtualID, &vi.SeasonVirtualID,
+		&vi.SeasonNumber, &vi.EpisodeNumber, &vi.MetadataJSON, &vi.CreatedAt, &vi.UpdatedAt,
+		&m.ID, &m.VirtualItemID, &m.UpstreamID, &m.UpstreamItemID, &m.UpstreamLibraryID,
+		&m.ItemType, &m.DateCreated, &m.PremiereDate, &m.SortName, &m.ImageTagsJSON,
+		&m.MatchConfidence, &m.MatchMethod, &manual, &lastSynced, &m.CreatedAt, &m.UpdatedAt,
+	)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, nil, ErrNotFound
+		}
+		return nil, nil, err
+	}
+	m.ManualOverride = manual != 0
+	if lastSynced.Valid {
+		t := lastSynced.Time
+		m.LastSyncedAt = &t
+	}
+	return &vi, &m, nil
+}
+
+// AttachUpstreamToVirtualItem links (upstreamID, upstreamItemID) to an existing targetVirtualID
+// if it is not already mapped elsewhere, enriching missing ProviderIds/metadata on targetVirtualID
+// without changing any existing VirtualItemID. Returns the authoritative VirtualItemID.
+func (s *Store) AttachUpstreamToVirtualItem(
+	ctx context.Context,
+	targetVirtualID, upstreamID, upstreamItemID, upstreamLibraryID string,
+	vi *VirtualItem,
+	matchConfidence float64,
+	matchMethod string,
+) (string, error) {
+	if strings.TrimSpace(targetVirtualID) == "" {
+		return s.ResolveOrCreateVirtualItem(ctx, upstreamID, upstreamItemID, upstreamLibraryID, vi)
+	}
+	now := time.Now().UTC()
+	tx, err := s.writer.BeginTx(ctx, nil)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var existingVID string
+	err = tx.QueryRowContext(ctx, `
+		SELECT virtual_item_id FROM item_mappings WHERE upstream_id = ? AND upstream_item_id = ?`,
+		upstreamID, upstreamItemID).Scan(&existingVID)
+	if err == nil {
+		if vi != nil {
+			enrichVirtualItemIfMissingTx(ctx, tx, existingVID, vi, now)
+		}
+		updateItemMappingTx(ctx, tx, upstreamID, upstreamItemID, upstreamLibraryID, vi, now)
+		if err := tx.Commit(); err != nil {
+			return "", err
+		}
+		return existingVID, nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return "", err
+	}
+
+	// Verify targetVirtualID still exists and does not already hold another mapping for upstreamID.
+	var exists int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(1) FROM virtual_items WHERE id = ?`, targetVirtualID).Scan(&exists); err != nil {
+		return "", err
+	}
+	if exists == 0 {
+		_ = tx.Rollback()
+		return s.ResolveOrCreateVirtualItem(ctx, upstreamID, upstreamItemID, upstreamLibraryID, vi)
+	}
+	var sameUpExists int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(1) FROM item_mappings WHERE virtual_item_id = ? AND upstream_id = ?`, targetVirtualID, upstreamID).Scan(&sameUpExists); err != nil {
+		return "", err
+	}
+	if sameUpExists > 0 {
+		_ = tx.Rollback()
+		return s.ResolveOrCreateVirtualItem(ctx, upstreamID, upstreamItemID, upstreamLibraryID, vi)
+	}
+
+	enrichVirtualItemIfMissingTx(ctx, tx, targetVirtualID, vi, now)
+	var itemType, dateCreated, premiereDate, sortName string
+	imgTags := "{}"
+	if vi != nil {
+		itemType = vi.ItemType
+		dateCreated = vi.DateCreated
+		premiereDate = vi.PremiereDate
+		sortName = vi.SortName
+		if vi.ImageTagsJSON != "" {
+			imgTags = vi.ImageTagsJSON
+		}
+	}
+	if matchConfidence <= 0 {
+		matchConfidence = 0.90
+	}
+	if matchMethod == "" {
+		matchMethod = "federated_merge"
+	}
+	_, err = tx.ExecContext(ctx, `
+		INSERT INTO item_mappings (
+			id, virtual_item_id, upstream_id, upstream_item_id, upstream_library_id,
+			item_type, date_created, premiere_date, sort_name, image_tags_json,
+			match_confidence, match_method, manual_override, last_synced_at, created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)`,
+		NewID(), targetVirtualID, upstreamID, upstreamItemID, upstreamLibraryID,
+		itemType, dateCreated, premiereDate, sortName, imgTags,
+		matchConfidence, matchMethod, now, now, now,
+	)
+	if err != nil {
+		return "", err
+	}
+	if err := tx.Commit(); err != nil {
+		return "", err
+	}
+	return targetVirtualID, nil
 }
 
 func updateVirtualItemTx(ctx context.Context, tx *sql.Tx, vid string, vi *VirtualItem, now time.Time) {
@@ -192,14 +344,15 @@ func updateVirtualItemTx(ctx context.Context, tx *sql.Tx, vid string, vi *Virtua
 			edition_tag = CASE WHEN ? != '' THEN ? ELSE edition_tag END,
 			overview = CASE WHEN ? != '' THEN ? ELSE overview END,
 			image_tags_json = CASE WHEN ? != '' THEN ? ELSE image_tags_json END,
-			tmdb_id = CASE WHEN ? != '' THEN ? ELSE tmdb_id END,
-			imdb_id = CASE WHEN ? != '' THEN ? ELSE imdb_id END,
-			tvdb_id = CASE WHEN ? != '' THEN ? ELSE tvdb_id END,
+			tmdb_id = CASE WHEN tmdb_id = '' AND ? != '' THEN ? ELSE tmdb_id END,
+			imdb_id = CASE WHEN imdb_id = '' AND ? != '' THEN ? ELSE imdb_id END,
+			tvdb_id = CASE WHEN tvdb_id = '' AND ? != '' THEN ? ELSE tvdb_id END,
 			parent_virtual_id = CASE WHEN ? != '' THEN ? ELSE parent_virtual_id END,
 			series_virtual_id = CASE WHEN ? != '' THEN ? ELSE series_virtual_id END,
 			season_virtual_id = CASE WHEN ? != '' THEN ? ELSE season_virtual_id END,
 			season_number = CASE WHEN ? > 0 THEN ? ELSE season_number END,
 			episode_number = CASE WHEN ? > 0 THEN ? ELSE episode_number END,
+			metadata_json = CASE WHEN ? != '' THEN ? ELSE metadata_json END,
 			updated_at = ?
 		WHERE id = ?`,
 		vi.ItemType, vi.ItemType,
@@ -215,16 +368,25 @@ func updateVirtualItemTx(ctx context.Context, tx *sql.Tx, vid string, vi *Virtua
 		vi.EditionTag, vi.EditionTag,
 		vi.Overview, vi.Overview,
 		imgTags, imgTags,
-		vi.TMDBID, vi.TMDBID,
-		vi.IMDbID, vi.IMDbID,
-		vi.TVDBID, vi.TVDBID,
+		CleanProviderID(vi.TMDBID), CleanProviderID(vi.TMDBID),
+		CleanProviderID(vi.IMDbID), CleanProviderID(vi.IMDbID),
+		CleanProviderID(vi.TVDBID), CleanProviderID(vi.TVDBID),
 		vi.ParentVirtualID, vi.ParentVirtualID,
 		vi.SeriesVirtualID, vi.SeriesVirtualID,
 		vi.SeasonVirtualID, vi.SeasonVirtualID,
 		vi.SeasonNumber, vi.SeasonNumber,
 		vi.EpisodeNumber, vi.EpisodeNumber,
+		cleanMetaJSON(vi.MetadataJSON), cleanMetaJSON(vi.MetadataJSON),
 		now, vid,
 	)
+}
+
+func cleanMetaJSON(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || trimmed == "{}" {
+		return ""
+	}
+	return trimmed
 }
 
 func enrichVirtualItemIfMissingTx(ctx context.Context, tx *sql.Tx, vid string, vi *VirtualItem, now time.Time) {
@@ -235,6 +397,7 @@ func enrichVirtualItemIfMissingTx(ctx context.Context, tx *sql.Tx, vid string, v
 	if imgTags == "{}" {
 		imgTags = ""
 	}
+	metaJSON := cleanMetaJSON(vi.MetadataJSON)
 	_, _ = tx.ExecContext(ctx, `
 		UPDATE virtual_items SET
 			media_type = CASE WHEN media_type = '' AND ? != '' THEN ? ELSE media_type END,
@@ -250,6 +413,7 @@ func enrichVirtualItemIfMissingTx(ctx context.Context, tx *sql.Tx, vid string, v
 			tmdb_id = CASE WHEN tmdb_id = '' AND ? != '' THEN ? ELSE tmdb_id END,
 			imdb_id = CASE WHEN imdb_id = '' AND ? != '' THEN ? ELSE imdb_id END,
 			tvdb_id = CASE WHEN tvdb_id = '' AND ? != '' THEN ? ELSE tvdb_id END,
+			metadata_json = CASE WHEN (metadata_json = '' OR metadata_json = '{}') AND ? != '' THEN ? ELSE metadata_json END,
 			updated_at = ?
 		WHERE id = ?`,
 		vi.MediaType, vi.MediaType,
@@ -262,9 +426,10 @@ func enrichVirtualItemIfMissingTx(ctx context.Context, tx *sql.Tx, vid string, v
 		vi.CommunityRating, vi.CommunityRating,
 		vi.Overview, vi.Overview,
 		imgTags, imgTags,
-		vi.TMDBID, vi.TMDBID,
-		vi.IMDbID, vi.IMDbID,
-		vi.TVDBID, vi.TVDBID,
+		CleanProviderID(vi.TMDBID), CleanProviderID(vi.TMDBID),
+		CleanProviderID(vi.IMDbID), CleanProviderID(vi.IMDbID),
+		CleanProviderID(vi.TVDBID), CleanProviderID(vi.TVDBID),
+		metaJSON, metaJSON,
 		now, vid,
 	)
 }
@@ -589,11 +754,13 @@ func (s *Store) UpsertMediaSource(ctx context.Context, ms *MediaSourceRecord) (*
 			UPDATE media_sources SET
 				virtual_item_id = ?, container = ?, protocol = ?, bitrate = ?, size_bytes = ?,
 				width = ?, height = ?, video_codec = ?, hdr_format = ?, audio_codec = ?,
-				subtitle_count = ?, edition_tag = ?, raw_source_json = ?, updated_at = ?
+				audio_tracks = ?, subtitle_count = ?, supports_direct_play = ?, edition_tag = ?,
+				raw_source_json = ?, updated_at = ?
 			WHERE id = ?`,
 			ms.VirtualItemID, ms.Container, ms.Protocol, ms.Bitrate, ms.SizeBytes,
 			ms.Width, ms.Height, ms.VideoCodec, ms.HDRFormat, ms.AudioCodec,
-			ms.SubtitleCount, ms.EditionTag, ms.RawSourceJSON, now, existingID,
+			ms.AudioTracks, ms.SubtitleCount, boolToInt(ms.SupportsDirectPlay), ms.EditionTag,
+			ms.RawSourceJSON, now, existingID,
 		)
 		if err != nil {
 			return nil, err
@@ -621,11 +788,11 @@ func (s *Store) UpsertMediaSource(ctx context.Context, ms *MediaSourceRecord) (*
 		INSERT INTO media_sources (
 			id, virtual_item_id, upstream_id, upstream_item_id, upstream_media_source_id,
 			container, protocol, bitrate, size_bytes, width, height, video_codec, hdr_format,
-			audio_codec, subtitle_count, edition_tag, raw_source_json, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			audio_codec, audio_tracks, subtitle_count, supports_direct_play, edition_tag, raw_source_json, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		ms.ID, ms.VirtualItemID, ms.UpstreamID, ms.UpstreamItemID, ms.UpstreamMediaSourceID,
 		ms.Container, ms.Protocol, ms.Bitrate, ms.SizeBytes, ms.Width, ms.Height, ms.VideoCodec,
-		ms.HDRFormat, ms.AudioCodec, ms.SubtitleCount, ms.EditionTag, ms.RawSourceJSON, now,
+		ms.HDRFormat, ms.AudioCodec, ms.AudioTracks, ms.SubtitleCount, boolToInt(ms.SupportsDirectPlay), ms.EditionTag, ms.RawSourceJSON, now,
 	)
 	if err != nil {
 		return nil, err
@@ -638,14 +805,15 @@ func (s *Store) UpsertMediaSource(ctx context.Context, ms *MediaSourceRecord) (*
 
 func (s *Store) GetMediaSourceByID(ctx context.Context, id string) (*MediaSourceRecord, error) {
 	var ms MediaSourceRecord
+	var directPlay int
 	err := s.reader.QueryRowContext(ctx, `
 		SELECT id, virtual_item_id, upstream_id, upstream_item_id, upstream_media_source_id,
 			container, protocol, bitrate, size_bytes, width, height, video_codec, hdr_format,
-			audio_codec, subtitle_count, edition_tag, raw_source_json, updated_at
+			audio_codec, audio_tracks, subtitle_count, supports_direct_play, edition_tag, raw_source_json, updated_at
 		FROM media_sources WHERE id = ?`, id).Scan(
 		&ms.ID, &ms.VirtualItemID, &ms.UpstreamID, &ms.UpstreamItemID, &ms.UpstreamMediaSourceID,
 		&ms.Container, &ms.Protocol, &ms.Bitrate, &ms.SizeBytes, &ms.Width, &ms.Height, &ms.VideoCodec,
-		&ms.HDRFormat, &ms.AudioCodec, &ms.SubtitleCount, &ms.EditionTag, &ms.RawSourceJSON, &ms.UpdatedAt,
+		&ms.HDRFormat, &ms.AudioCodec, &ms.AudioTracks, &ms.SubtitleCount, &directPlay, &ms.EditionTag, &ms.RawSourceJSON, &ms.UpdatedAt,
 	)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -653,6 +821,7 @@ func (s *Store) GetMediaSourceByID(ctx context.Context, id string) (*MediaSource
 		}
 		return nil, err
 	}
+	ms.SupportsDirectPlay = directPlay != 0
 	return &ms, nil
 }
 
@@ -696,10 +865,15 @@ func (s *Store) UpsertPlaybackHistory(ctx context.Context, userID, virtualItemID
 func (s *Store) GetPlaybackHistory(ctx context.Context, userID, virtualItemID string) (*PlaybackHistory, error) {
 	var h PlaybackHistory
 	var played int
+	var lastEvent sql.NullTime
 	err := s.reader.QueryRowContext(ctx, `
-		SELECT id, user_id, virtual_item_id, position_ticks, played, play_count, last_played_at, updated_at
+		SELECT id, user_id, virtual_item_id, position_ticks, runtime_ticks, played, play_count,
+			last_played_at, last_upstream_id, last_media_source_id, last_session_id,
+			last_device_id, last_edition_tag, last_event_at, play_counted_session_id, updated_at
 		FROM playback_history WHERE user_id = ? AND virtual_item_id = ?`, userID, virtualItemID).Scan(
-		&h.ID, &h.UserID, &h.VirtualItemID, &h.PositionTicks, &played, &h.PlayCount, &h.LastPlayedAt, &h.UpdatedAt,
+		&h.ID, &h.UserID, &h.VirtualItemID, &h.PositionTicks, &h.RuntimeTicks, &played, &h.PlayCount,
+		&h.LastPlayedAt, &h.LastUpstreamID, &h.LastMediaSourceID, &h.LastSessionID,
+		&h.LastDeviceID, &h.LastEditionTag, &lastEvent, &h.PlayCountedSessionID, &h.UpdatedAt,
 	)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -708,5 +882,23 @@ func (s *Store) GetPlaybackHistory(ctx context.Context, userID, virtualItemID st
 		return nil, err
 	}
 	h.Played = played != 0
+	if lastEvent.Valid {
+		t := lastEvent.Time
+		h.LastEventAt = &t
+	}
 	return &h, nil
+}
+
+// HasMediaSourcesForUpstreamItem returns true if at least one MediaSourceRecord is already
+// persisted for (upstreamID, upstreamItemID), using the unique composite index in O(log N).
+func (s *Store) HasMediaSourcesForUpstreamItem(ctx context.Context, upstreamID, upstreamItemID string) bool {
+	if upstreamID == "" || upstreamItemID == "" {
+		return false
+	}
+	var one int
+	err := s.reader.QueryRowContext(ctx, `
+		SELECT 1 FROM media_sources WHERE upstream_id = ? AND upstream_item_id = ? LIMIT 1`,
+		upstreamID, upstreamItemID,
+	).Scan(&one)
+	return err == nil
 }

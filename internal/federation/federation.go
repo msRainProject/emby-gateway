@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/url"
@@ -20,24 +21,30 @@ import (
 	"relay/internal/account"
 	"relay/internal/cache"
 	"relay/internal/clientip"
+	"relay/internal/config"
 	"relay/internal/device"
 	"relay/internal/library"
 	"relay/internal/metadata"
 	"relay/internal/scheduler"
+	"relay/internal/search"
 	"relay/internal/session"
 	"relay/internal/storage"
+	"relay/internal/transport"
 	"relay/internal/upstream"
+	"relay/internal/userstate"
 )
 
 const (
-	viewsCacheTTL          = 30 * time.Second
-	seasonsCacheTTL        = 30 * time.Second
-	itemsCacheTTL          = 15 * time.Second
-	searchCacheTTL         = 15 * time.Second
-	resumeCacheTTL         = 5 * time.Second
-	maxFanoutConcurrency   = 8
-	defaultFanoutTimeout   = 15 * time.Second
-	maxFanoutFetchPageSize = 2000
+	viewsCacheTTL              = 30 * time.Second
+	seasonsCacheTTL            = 30 * time.Second
+	itemsCacheTTL              = 15 * time.Second
+	searchCacheTTL             = 15 * time.Second
+	resumeCacheTTL             = 5 * time.Second
+	maxFanoutConcurrency       = 8
+	defaultFanoutTimeout       = 15 * time.Second
+	maxFanoutFetchPageSize     = 2000
+	clientDirectResolveTimeout = 12 * time.Second
+	clientDirectBindingTTL     = 90 * time.Second
 )
 
 // ErrNoAuthorizedUpstream indicates that a local user has no enabled authorized upstream server.
@@ -65,18 +72,26 @@ type authFlight struct {
 // Service orchestrates upstream Emby federation calls, per-user credential & device identity
 // isolation, virtual ID rewriting, user-scoped caching, playback scheduling, and session binding.
 type Service struct {
-	store       *storage.Store
-	accounts    *account.Service
-	devices     *device.Manager
-	upClient    *upstream.Client
-	mapper      *metadata.Mapper
-	sessMgr     *session.Manager
-	cacheStore  *cache.Cache
-	libSvc      *library.Service
-	serverID    string
-	logger      *slog.Logger
-	authMu      sync.Mutex
-	authFlights map[string]*authFlight
+	store            *storage.Store
+	accounts         *account.Service
+	devices          *device.Manager
+	upClient         *upstream.Client
+	mapper           *metadata.Mapper
+	sessMgr          *session.Manager
+	cacheStore       *cache.Cache
+	libSvc           *library.Service
+	searchInitMu     sync.Mutex
+	searchCoord      *search.Coordinator
+	userStateMu      sync.Mutex
+	userState        *userstate.Service
+	schedulerModeFn  func() string
+	schedulerWeights config.SchedulerWeights
+	serverID         string
+	logger           *slog.Logger
+	transportMu      sync.Mutex
+	transportMgr     *transport.Manager
+	authMu           sync.Mutex
+	authFlights      map[string]*authFlight
 }
 
 // NewService constructs a federation Service.
@@ -114,6 +129,153 @@ func (s *Service) SetLibraryService(ls *library.Service) {
 	if s != nil && ls != nil {
 		s.libSvc = ls
 	}
+}
+
+// SetUserStateService binds the shared authoritative local UserState service.
+func (s *Service) SetUserStateService(us *userstate.Service) {
+	if s == nil {
+		return
+	}
+	s.userStateMu.Lock()
+	s.userState = us
+	s.userStateMu.Unlock()
+}
+
+// UserState returns the active local UserState service, lazily creating a default instance
+// backed by s.store when not explicitly injected (e.g. in isolated package tests).
+func (s *Service) UserState() *userstate.Service {
+	if s == nil {
+		return nil
+	}
+	s.userStateMu.Lock()
+	defer s.userStateMu.Unlock()
+	if s.userState == nil && s.store != nil {
+		s.userState = userstate.NewService(s.store, userstate.Config{}, s.logger)
+	}
+	return s.userState
+}
+
+// SetSchedulerPolicyProvider configures the live Smart Auto scheduling mode provider and weights.
+func (s *Service) SetSchedulerPolicyProvider(modeFn func() string, weights config.SchedulerWeights) {
+	if s == nil {
+		return
+	}
+	s.schedulerModeFn = modeFn
+	s.schedulerWeights = weights
+}
+
+// SetTransportManager attaches the optional Transport Manager used to advertise a client-safe
+// absolute DirectStreamUrl at PlaybackInfo time so header-auth players (SenPlayer/KSPlayer)
+// open the origin/CDN URL as a fresh media request instead of following a 302 that forwards
+// Relay's X-Emby-Token.
+func (s *Service) SetTransportManager(tm *transport.Manager) {
+	if s == nil {
+		return
+	}
+	s.transportMu.Lock()
+	s.transportMgr = tm
+	s.transportMu.Unlock()
+}
+
+func (s *Service) transportManager() *transport.Manager {
+	if s == nil {
+		return nil
+	}
+	s.transportMu.Lock()
+	defer s.transportMu.Unlock()
+	return s.transportMgr
+}
+
+func (s *Service) currentSchedulerPolicy(requireDownload bool) scheduler.Policy {
+	mode := scheduler.ModeBalanced
+	if s != nil && s.schedulerModeFn != nil {
+		if m := scheduler.NormalizeMode(s.schedulerModeFn()); m != "" {
+			mode = m
+		}
+	}
+	weights := scheduler.DefaultWeights()
+	if s != nil && (s.schedulerWeights.Quality > 0 || s.schedulerWeights.Compatibility > 0 ||
+		s.schedulerWeights.Latency > 0 || s.schedulerWeights.Stability > 0 || s.schedulerWeights.Bandwidth > 0) {
+		weights = s.schedulerWeights
+	}
+	return scheduler.Policy{
+		Mode:            mode,
+		Weights:         weights,
+		RequireDownload: requireDownload,
+	}
+}
+
+func pickBestMediaSourceByUpstream(recs []storage.MediaSourceRecord) map[string]storage.MediaSourceRecord {
+	best := make(map[string]storage.MediaSourceRecord)
+	for _, r := range recs {
+		cur, ok := best[r.UpstreamID]
+		if !ok || r.Height > cur.Height || (r.Height == cur.Height && r.Bitrate > cur.Bitrate) {
+			best[r.UpstreamID] = r
+		}
+	}
+	return best
+}
+
+func buildSchedulerCandidate(
+	au storage.AuthorizedUpstream,
+	upstreamItemID string,
+	devAuth *storage.DeviceAuthorization,
+	activeUpSessions int,
+	activeAccSessions int,
+	bestRec *storage.MediaSourceRecord,
+	globalTransportMode string,
+	now time.Time,
+) scheduler.Candidate {
+	dirElig, dirStatus := upstreamDirectRedirectHint(au.Upstream, globalTransportMode, now)
+	cand := scheduler.Candidate{
+		Authorized:             au,
+		UpstreamItemID:         upstreamItemID,
+		DeviceAuth:             devAuth,
+		ActiveUpstreamSessions: activeUpSessions,
+		ActiveAccountSessions:  activeAccSessions,
+		DirectRedirectEligible: dirElig,
+		DirectRedirectStatus:   dirStatus,
+		PlaybackSuccessCount:   au.Health.PlaybackSuccessCount,
+		PlaybackFailureCount:   au.Health.PlaybackFailureCount,
+	}
+	if au.Health.APILatencyMS > 0 {
+		v := int64(au.Health.APILatencyMS)
+		cand.APILatencyMS = &v
+	} else if au.Health.LatencyMS > 0 {
+		v := int64(au.Health.LatencyMS)
+		cand.APILatencyMS = &v
+	}
+	if au.Health.MediaTTFBMS > 0 {
+		v := int64(au.Health.MediaTTFBMS)
+		cand.TTFBMS = &v
+	}
+	if bestRec != nil {
+		cand.Width = bestRec.Width
+		cand.Height = bestRec.Height
+		cand.Bitrate = bestRec.Bitrate
+		cand.Container = bestRec.Container
+		cand.VideoCodec = bestRec.VideoCodec
+		cand.HDRFormat = bestRec.HDRFormat
+		cand.AudioCodec = bestRec.AudioCodec
+		cand.AudioTracks = bestRec.AudioTracks
+		cand.SubtitleCount = bestRec.SubtitleCount
+		dp := bestRec.SupportsDirectPlay
+		cand.SupportsDirectPlay = &dp
+	}
+	return cand
+}
+
+func prioritizePrimaryCatalog(mappings []metadata.ResolvedMapping) []metadata.ResolvedMapping {
+	ordered := sortMappingsByHealthAndPriority(mappings)
+	sort.SliceStable(ordered, func(i, j int) bool {
+		pi := ordered[i].Authorized.Upstream.PrimaryCatalog && ordered[i].Authorized.Health.Status != "offline"
+		pj := ordered[j].Authorized.Upstream.PrimaryCatalog && ordered[j].Authorized.Health.Status != "offline"
+		if pi != pj {
+			return pi
+		}
+		return false
+	})
+	return ordered
 }
 
 // BuildCallContext decrypts per-user upstream credentials, ensures a deterministic per-(user, device,
@@ -260,9 +422,8 @@ func (s *Service) PrimaryUpstreamForUser(ctx context.Context, userID string) (st
 	return auths[0], nil
 }
 
-// GetViews returns ONLY Relay's persistent Virtual Libraries authorized for userID (never raw
-// upstream library directories). Upstream /Views are still probed (with 30s per-user/upstream cache)
-// to verify device authorization and auto-discover new upstream libraries into upstream_libraries.
+// GetViews proxies the single configured Primary Catalog upstream's real Emby libraries.
+// Other upstreams are never queried during normal browsing; virtual libraries are not synthesized.
 func (s *Service) GetViews(
 	ctx context.Context,
 	userID string,
@@ -276,111 +437,16 @@ func (s *Service) GetViews(
 	if len(auths) == 0 {
 		return nil, ErrNoAuthorizedUpstream
 	}
-
-	healthyUpstreams := make(map[string]bool, len(auths))
-	visibleLibsByUp := make(map[string]map[string]struct{}, len(auths))
-	var (
-		successCount int
-		firstErr     error
-	)
-	if len(auths) == 1 {
-		visIDs, err := s.discoverUpstreamViewsCached(ctx, userID, dev, ipInfo, auths[0])
-		if err != nil {
-			return nil, err
-		}
-		healthyUpstreams[auths[0].Upstream.ID] = true
-		if len(visIDs) > 0 {
-			set := make(map[string]struct{}, len(visIDs))
-			for _, id := range visIDs {
-				set[id] = struct{}{}
-			}
-			visibleLibsByUp[auths[0].Upstream.ID] = set
-		}
-		successCount = 1
-	} else {
-		results := fanoutUpstreams(ctx, auths, func(subCtx context.Context, au storage.AuthorizedUpstream) ([]string, error) {
-			return s.discoverUpstreamViewsCached(subCtx, userID, dev, ipInfo, au)
-		})
-		for _, r := range results {
-			if r.err != nil {
-				if firstErr == nil {
-					firstErr = r.err
-				}
-				s.logger.Warn("multi-upstream partial failure",
-					"op", "GetViews",
-					"user_id", userID,
-					"upstream_id", r.au.Upstream.ID,
-					"upstream_name", r.au.Upstream.Name,
-					"err", r.err,
-				)
-				continue
-			}
-			healthyUpstreams[r.au.Upstream.ID] = true
-			if len(r.val) > 0 {
-				set := make(map[string]struct{}, len(r.val))
-				for _, id := range r.val {
-					set[id] = struct{}{}
-				}
-				visibleLibsByUp[r.au.Upstream.ID] = set
-			}
-			successCount++
-		}
-		if successCount == 0 {
-			return nil, firstErr
-		}
-	}
-
-	vlibs, err := s.store.ListVirtualLibraries(ctx)
-	if err != nil {
-		return nil, err
-	}
-	syncStates, _ := s.store.ListLibrarySyncStates(ctx)
-	syncByKey := make(map[string]storage.LibrarySyncState, len(syncStates))
-	for _, st := range syncStates {
-		syncByKey[st.UpstreamID+":"+st.UpstreamLibraryID] = st
-	}
-
-	items := make([]any, 0, len(vlibs))
-	for _, vl := range vlibs {
-		if !vl.Enabled || vl.Hidden || !userAllowedForVirtualLibrary(vl, userID) {
-			continue
-		}
-		targets, err := s.resolveAuthorizedTargetsForVirtualLibrary(ctx, userID, vl, auths)
-		if err != nil {
-			return nil, err
-		}
-		activeTargets := make([]authorizedLibraryTarget, 0, len(targets))
-		for _, t := range targets {
-			if visSet, hasVis := visibleLibsByUp[t.AU.Upstream.ID]; hasVis {
-				if _, visible := visSet[t.UpstreamLibraryID]; !visible {
-					continue
-				}
-			}
-			if healthyUpstreams[t.AU.Upstream.ID] {
-				activeTargets = append(activeTargets, t)
-				continue
-			}
-			if st, ok := syncByKey[t.AU.Upstream.ID+":"+t.UpstreamLibraryID]; ok && st.Status == "completed" {
-				activeTargets = append(activeTargets, t)
-			}
-		}
-		if len(activeTargets) == 0 {
-			continue
-		}
-		dedupCount, _ := s.store.CountIndexedDedupedItemsForPairs(ctx, targetsToPairs(activeTargets))
-		items = append(items, s.buildVirtualLibraryDTO(ctx, vl, activeTargets, syncByKey, dedupCount))
-	}
-
-	return map[string]any{
-		"Items":            items,
-		"TotalRecordCount": len(items),
-	}, nil
+	return s.getSingleCatalogViews(ctx, userID, dev, ipInfo, auths)
 }
 
-// GetItems serves /Users/{uid}/Items and /Items over Relay's Virtual Library Federation architecture.
-// When ParentId is a VirtualLibraryID, queries use the local SQLite index (if all mapped libraries are
-// synced) or live fan-out across authorized mapped upstream libraries with true global deduplication,
-// global sorting, and global pagination.
+// GetItems dispatches Emby /Users/{uid}/Items and /Items under Single Catalog · Multi-Source Playback
+// with Local User State authority:
+//   - Any user-personal-state filter (IsFavorite, IsResumable, IsPlayed, IsUnplayed, IsFavoriteOrLikes):
+//     evaluated strictly locally by Relay (never delegated to upstream Emby user state).
+//   - With SearchTerm: realtime federated search across all enabled search_enabled authorized upstreams.
+//   - Normal browsing: single Primary Catalog proxy (plus seamless resolution for non-primary exclusive
+//     ParentId/Ids/SeriesId/SeasonId drill-downs discovered via search).
 func (s *Service) GetItems(
 	ctx context.Context,
 	userID string,
@@ -389,6 +455,45 @@ func (s *Service) GetItems(
 	userScoped bool,
 	query url.Values,
 ) (map[string]any, error) {
+	if dev != nil && dev.IsBlocked {
+		return nil, device.ErrDeviceBlocked
+	}
+
+	if spec := userstate.ParseUserStateFilters(query); spec.HasAny() {
+		if us := s.UserState(); us != nil {
+			var fetchCatalog userstate.CatalogPageFetcher
+			if spec.RequiresCatalogBacking() {
+				auths, err := s.listEnabledAuthorizedUpstreams(ctx, userID)
+				if err != nil {
+					return nil, err
+				}
+				if len(auths) == 0 {
+					return nil, ErrNoAuthorizedUpstream
+				}
+				_, hadUserID := sanitizeForwardQuery(query)
+				fetchCatalog = func(fCtx context.Context, cleanedQ url.Values) ([]any, int, error) {
+					res, err := s.getSingleCatalogItems(fCtx, userID, dev, ipInfo, auths, userScoped, hadUserID, cleanedQ)
+					if err != nil {
+						return nil, 0, err
+					}
+					items, _ := res["Items"].([]any)
+					total := intVal(res["TotalRecordCount"])
+					if total < len(items) {
+						total = len(items)
+					}
+					return items, total, nil
+				}
+			}
+			return us.FilterByUserState(ctx, userstate.StateFilterRequest{
+				UserID:       userID,
+				ServerID:     s.serverID,
+				RawQuery:     query,
+				Spec:         spec,
+				FetchCatalog: fetchCatalog,
+			})
+		}
+	}
+
 	auths, err := s.listEnabledAuthorizedUpstreams(ctx, userID)
 	if err != nil {
 		return nil, err
@@ -397,103 +502,24 @@ func (s *Service) GetItems(
 		return nil, ErrNoAuthorizedUpstream
 	}
 
-	// 1. ParentId handling: VirtualLibraryID first, then multi-upstream virtual item (Series/Season/Folder).
-	if parentID := findQueryValueCI(query, "ParentId"); parentID != "" {
-		if vl, vlErr := s.store.GetVirtualLibrary(ctx, parentID); vlErr == nil && vl != nil {
-			if !vl.Enabled || vl.Hidden || !userAllowedForVirtualLibrary(*vl, userID) {
-				return nil, metadata.ErrItemUnauthorized
-			}
-			targets, err := s.resolveAuthorizedTargetsForVirtualLibrary(ctx, userID, *vl, auths)
-			if err != nil {
-				return nil, err
-			}
-			if len(targets) == 0 {
-				startIndex, _ := parsePaginationParams(query)
-				return map[string]any{
-					"Items":            []any{},
-					"TotalRecordCount": 0,
-					"StartIndex":       startIndex,
-				}, nil
-			}
-			if s.canServeFromLocalIndex(ctx, targets, query) {
-				return s.queryFromLocalIndex(ctx, userID, dev, ipInfo, vl, targets, query)
-			}
-			return s.queryTargetsLive(ctx, "GetItems", userID, dev, ipInfo, vl.ID, targets, userScoped, query)
+	searchTerm := strings.TrimSpace(findQueryValueCI(query, "SearchTerm"))
+	if searchTerm != "" &&
+		findQueryValueCI(query, "Ids") == "" &&
+		findQueryValueCI(query, "SeriesId") == "" &&
+		findQueryValueCI(query, "SeasonId") == "" {
+		// If client scoped search to a non-primary Series/Season ParentId, let catalog handler handle it;
+		// otherwise search across all authorized search_enabled upstreams (including Primary Catalog).
+		parentID := findQueryValueCI(query, "ParentId")
+		if parentID == "" {
+			return s.searchItemsFederated(ctx, userID, dev, ipInfo, auths, nil, userScoped, query)
 		}
-
-		parentMappings, mapErr := s.resolveAuthorizedItemMappings(ctx, userID, parentID, auths)
-		if errors.Is(mapErr, metadata.ErrItemUnauthorized) {
-			return nil, metadata.ErrItemUnauthorized
-		}
-		if mapErr == nil && len(parentMappings) > 0 {
-			return s.queryItemsByParentMappings(ctx, userID, dev, ipInfo, parentID, parentMappings, userScoped, query)
-		}
-		// Never forward an unresolved client ParentId to raw upstream servers once libraries are discovered.
-		if s.hasDiscoveredLibrariesForAuths(ctx, auths) {
-			return nil, metadata.ErrItemNotFound
-		}
+		// Global search when client passes a real catalog library ParentId: still route through
+		// federated search across all search_enabled upstreams (or Primary Catalog if folder-pinned).
+		return s.searchItemsFederated(ctx, userID, dev, ipInfo, auths, nil, userScoped, query)
 	}
 
-	// 2. Explicit Ids batch lookup (supports both VirtualLibraryIDs and deduplicated VirtualItemIDs).
-	if idsRaw := findQueryValueCI(query, "Ids"); idsRaw != "" {
-		if ids := splitCSV(idsRaw); len(ids) > 0 {
-			return s.fetchItemsByVirtualIDsBatched(ctx, userID, dev, ipInfo, auths, ids, userScoped, query)
-		}
-	}
-
-	// 3. Explicit SeriesId / SeasonId query translation.
-	if findQueryValueCI(query, "SeriesId") != "" || findQueryValueCI(query, "SeasonId") != "" {
-		au, upstreamQuery, hadUserID, isPinned, err := s.prepareUpstreamQuery(ctx, auths, nil, query, []string{"SeriesId", "SeasonId"}, false)
-		if err != nil {
-			return nil, err
-		}
-		if len(auths) == 1 || isPinned {
-			return s.fetchItemsSingle(ctx, userID, dev, ipInfo, au, userScoped, hadUserID, upstreamQuery)
-		}
-	}
-
-	// 4. Global unpinned query: scope strictly to user's authorized mapped libraries (local index or live fan-out).
-	targets, err := s.resolveAllAuthorizedMappedTargets(ctx, userID, auths)
-	if err != nil {
-		return nil, err
-	}
-	if len(targets) > 0 {
-		if s.canServeFromLocalIndex(ctx, targets, query) {
-			return s.queryFromLocalIndex(ctx, userID, dev, ipInfo, nil, targets, query)
-		}
-		return s.queryTargetsLive(ctx, "GetItems", userID, dev, ipInfo, "", targets, userScoped, query)
-	}
-	// Never fail open to raw upstream libraries once libraries have been discovered.
-	if s.hasDiscoveredLibrariesForAuths(ctx, auths) {
-		startIndex, _ := parsePaginationParams(query)
-		return map[string]any{
-			"Items":            []any{},
-			"TotalRecordCount": 0,
-			"StartIndex":       startIndex,
-		}, nil
-	}
-
-	// Fallback when no upstream libraries have been discovered/mapped yet.
-	au, upstreamQuery, hadUserID, isPinned, err := s.prepareUpstreamQuery(ctx, auths, nil, query, []string{"ParentId", "SeriesId", "SeasonId"}, true)
-	if err != nil {
-		return nil, err
-	}
-	if len(auths) == 1 || isPinned {
-		return s.fetchItemsSingle(ctx, userID, dev, ipInfo, au, userScoped, hadUserID, upstreamQuery)
-	}
-
-	startIndex, limit := parsePaginationParams(upstreamQuery)
-	sortBy := findQueryValueCI(upstreamQuery, "SortBy")
-	sortOrder := strings.ToLower(findQueryValueCI(upstreamQuery, "SortOrder"))
-	desc := sortOrder == "descending" || sortOrder == "desc"
-	perUpQuery := buildFanoutPageQuery(upstreamQuery, startIndex, limit)
-	ensureFieldsInQuery(perUpQuery, "ProviderIds", "OriginalTitle", "DateCreated", "PremiereDate", "SortName")
-	results := fanoutUpstreams(ctx, auths, func(subCtx context.Context, target storage.AuthorizedUpstream) (map[string]any, error) {
-		return s.fetchItemsSingle(subCtx, userID, dev, ipInfo, target, userScoped, hadUserID, cloneQuery(perUpQuery))
-	})
-	return s.mergeFanoutQueryResults("GetItems", userID, results, "Items", startIndex, limit, func(items []any) {
-		sortMergedItems(items, sortBy, desc)
-	}, true)
+	_, hadUserID := sanitizeForwardQuery(query)
+	return s.getSingleCatalogItems(ctx, userID, dev, ipInfo, auths, userScoped, hadUserID, query)
 }
 
 func (s *Service) fetchItemsSingle(
@@ -531,6 +557,7 @@ func (s *Service) fetchItemsSingle(
 		if err := s.mapper.RewriteQueryResult(loadCtx, callAU.Upstream.ID, s.serverID, res); err != nil {
 			return nil, err
 		}
+		userstate.StripUpstreamQueryResult(res)
 		return res, nil
 	})
 	if err != nil {
@@ -560,28 +587,13 @@ func (s *Service) GetItem(
 		return nil, ErrNoAuthorizedUpstream
 	}
 
-	if vl, vlErr := s.store.GetVirtualLibrary(ctx, virtualItemID); vlErr == nil && vl != nil {
-		if !vl.Enabled || vl.Hidden || !userAllowedForVirtualLibrary(*vl, userID) {
-			return nil, metadata.ErrItemUnauthorized
-		}
-		targets, err := s.resolveAuthorizedTargetsForVirtualLibrary(ctx, userID, *vl, auths)
-		if err != nil {
-			return nil, err
-		}
-		syncStates, _ := s.store.ListLibrarySyncStates(ctx)
-		syncByKey := make(map[string]storage.LibrarySyncState, len(syncStates))
-		for _, st := range syncStates {
-			syncByKey[st.UpstreamID+":"+st.UpstreamLibraryID] = st
-		}
-		dedupCount, _ := s.store.CountIndexedDedupedItemsForPairs(ctx, targetsToPairs(targets))
-		return s.buildVirtualLibraryDTO(ctx, *vl, targets, syncByKey, dedupCount), nil
-	}
-
 	mappings, err := s.resolveAuthorizedItemMappings(ctx, userID, virtualItemID, auths)
 	if err != nil {
 		return nil, err
 	}
-	ordered, evalByUp := s.evaluateItemMappingsForScheduler(ctx, dev, virtualItemID, mappings)
+	// Prefer Primary Catalog for metadata detail when mapped there, falling back cleanly to
+	// mapped exclusive upstream(s) for items discovered via federated search.
+	ordered := prioritizePrimaryCatalog(mappings)
 	upstreamQuery, _ := sanitizeForwardQuery(query)
 
 	var (
@@ -601,23 +613,25 @@ func (s *Service) GetItem(
 		val, fetchErr := s.cachedDo(ctx, cacheKey, itemsCacheTTL, func(loadCtx context.Context) (any, error) {
 			var res map[string]any
 			callAU := au
-			if err := s.callWithAuthRetry(loadCtx, dev, &callAU, ipInfo, func(cc upstream.CallContext) error {
-				var callErr error
-				res, callErr = s.upClient.GetItem(loadCtx, cc, mp.UpstreamItemID, upstreamQuery)
-				return callErr
-			}); err != nil {
-				return nil, err
+			callStart := time.Now()
+			callErr := s.callWithAuthRetry(loadCtx, dev, &callAU, ipInfo, func(cc upstream.CallContext) error {
+				var innerErr error
+				res, innerErr = s.upClient.GetItem(loadCtx, cc, mp.UpstreamItemID, upstreamQuery)
+				return innerErr
+			})
+			s.recordPrimaryAPILatency(callAU.Upstream.ID, time.Since(callStart), callErr)
+			if callErr != nil {
+				return nil, callErr
 			}
 			if res == nil {
 				res = map[string]any{}
 			}
-			mappedVLib := s.store.GetMappedVirtualLibraryID(loadCtx, callAU.Upstream.ID, mp.Mapping.UpstreamLibraryID)
 			if _, err := s.mapper.RewriteItemWithOptions(loadCtx, callAU.Upstream.ID, s.serverID, res, metadata.RewriteOptions{
 				UpstreamLibraryID: mp.Mapping.UpstreamLibraryID,
-				VirtualLibraryID:  mappedVLib,
 			}); err != nil {
 				return nil, err
 			}
+			userstate.StripUpstreamUserData(res)
 			return res, nil
 		})
 		if fetchErr != nil {
@@ -637,14 +651,44 @@ func (s *Service) GetItem(
 		break
 	}
 	if out == nil {
+		// Offline resilience: if the user already has local history/favorite state for this item
+		// and all authorized upstreams are temporarily unreachable, return the local display snapshot
+		// (without MediaSources so playback availability is still verified honestly on Play).
+		if firstErr != nil && isUpstreamOfflineError(firstErr) && s.store != nil {
+			if us := s.UserState(); us != nil {
+				if hasState, _ := us.HasUserState(ctx, userID, virtualItemID); hasState {
+					if vi, viErr := s.store.GetVirtualItem(ctx, virtualItemID); viErr == nil && vi != nil {
+						dto := metadata.BuildBaseItemDTO(*vi, s.serverID, "")
+						_ = us.OverlayItem(ctx, userID, dto)
+						return dto, nil
+					}
+				}
+			}
+		}
 		return nil, firstErr
 	}
 
 	s.overlayItemUserData(ctx, userID, chosenAU.Account.AuthMode, out)
 	rawMS, hasRawMS := out["MediaSources"].([]any)
-	if len(mappings) > 1 && (hasRawMS || isPlayableItemType(stringVal(out["Type"]))) {
+	itemType := stringVal(out["Type"])
+	// On-demand cross-upstream source resolution on Detail page open (strictly for playable Movie/Episode
+	// items when full detail or MediaSources is requested; protected by Singleflight + 10m TTL + bounded pool
+	// so Infuse/SenPlayer wall prefetch never triggers upstream storms).
+	rawFields := strings.TrimSpace(findQueryValueCI(query, "Fields"))
+	wantsSources := rawFields == "" || queryRequestsField(query, "MediaSources")
+	if isPlayableItemType(itemType) && wantsSources {
+		if expanded, resErr := s.ResolveCrossUpstreamSources(ctx, userID, dev, ipInfo, virtualItemID, auths); resErr == nil && len(expanded) > 0 {
+			mappings = expanded
+		}
+	}
+	if wantsSources && !chosenAU.Upstream.PlaybackEnabled && hasRawMS {
+		out["MediaSources"] = []any{}
+		rawMS = nil
+	}
+	var evalByUp map[string]scheduler.Evaluation
+	if wantsSources && (len(mappings) > 1 || !chosenAU.Upstream.PlaybackEnabled) && (hasRawMS || isPlayableItemType(itemType)) {
 		cachedStreams := s.probeAlternateMediaSources(ctx, userID, dev, ipInfo, virtualItemID, chosenAU.Upstream.ID, mappings, altMediaProbeGetItemCap)
-		// Re-evaluate scheduler scores once alternate sources' resolution/bitrate are populated.
+		// Re-evaluate Smart Auto scheduler scores once alternate sources' resolution/bitrate are populated.
 		_, evalByUp = s.evaluateItemMappingsForScheduler(ctx, dev, virtualItemID, mappings)
 		seenMS := make(map[string]struct{}, len(rawMS))
 		storedByID := make(map[string]storage.MediaSourceRecord)
@@ -708,9 +752,7 @@ func (s *Service) GetItem(
 	return out, nil
 }
 
-// GetLatest queries /Users/{uid}/Items/Latest over Relay's Virtual Library Federation.
-// Supports ParentId=VirtualLibraryID (serving from local index if synced, else live target fan-out),
-// deduplicates identical items across upstreams, and sorts globally by DateCreated DESC.
+// GetLatest proxies /Users/{uid}/Items/Latest strictly to the single Primary Catalog upstream.
 func (s *Service) GetLatest(
 	ctx context.Context,
 	userID string,
@@ -725,104 +767,7 @@ func (s *Service) GetLatest(
 	if len(auths) == 0 {
 		return nil, ErrNoAuthorizedUpstream
 	}
-
-	if parentID := findQueryValueCI(query, "ParentId"); parentID != "" {
-		if vl, vlErr := s.store.GetVirtualLibrary(ctx, parentID); vlErr == nil && vl != nil {
-			if !vl.Enabled || vl.Hidden || !userAllowedForVirtualLibrary(*vl, userID) {
-				return nil, metadata.ErrItemUnauthorized
-			}
-			targets, err := s.resolveAuthorizedTargetsForVirtualLibrary(ctx, userID, *vl, auths)
-			if err != nil {
-				return nil, err
-			}
-			if len(targets) == 0 {
-				return []map[string]any{}, nil
-			}
-			if findQueryValueCI(query, "GroupItems") == "" && s.canServeFromLocalIndex(ctx, targets, query) {
-				return s.queryLocalIndexLatest(ctx, userID, dev, ipInfo, vl, targets, query)
-			}
-			return s.queryLatestTargetsLive(ctx, userID, dev, ipInfo, vl.ID, targets, query)
-		}
-		if s.hasDiscoveredLibrariesForAuths(ctx, auths) {
-			return nil, metadata.ErrItemNotFound
-		}
-	} else {
-		targets, err := s.resolveAllAuthorizedMappedTargets(ctx, userID, auths)
-		if err != nil {
-			return nil, err
-		}
-		if len(targets) > 0 {
-			if findQueryValueCI(query, "GroupItems") == "" && s.canServeFromLocalIndex(ctx, targets, query) {
-				return s.queryLocalIndexLatest(ctx, userID, dev, ipInfo, nil, targets, query)
-			}
-			return s.queryLatestTargetsLive(ctx, userID, dev, ipInfo, "", targets, query)
-		}
-		if s.hasDiscoveredLibrariesForAuths(ctx, auths) {
-			return []map[string]any{}, nil
-		}
-	}
-
-	au, upstreamQuery, _, isPinned, err := s.prepareUpstreamQuery(ctx, auths, nil, query, []string{"ParentId"}, false)
-	if err != nil {
-		return nil, err
-	}
-	if len(auths) == 1 || isPinned || findQueryValueCI(query, "ParentId") != "" {
-		return s.fetchLatestSingle(ctx, userID, dev, ipInfo, au, upstreamQuery)
-	}
-
-	_, limit := parsePaginationParams(upstreamQuery)
-	ensureFieldsInQuery(upstreamQuery, "ProviderIds", "OriginalTitle", "DateCreated", "PremiereDate", "SortName")
-	results := fanoutUpstreams(ctx, auths, func(subCtx context.Context, target storage.AuthorizedUpstream) ([]map[string]any, error) {
-		return s.fetchLatestSingle(subCtx, userID, dev, ipInfo, target, cloneQuery(upstreamQuery))
-	})
-
-	var (
-		successCount int
-		firstErr     error
-	)
-	merged := make([]map[string]any, 0)
-	seenIDs := make(map[string]struct{})
-	for _, r := range results {
-		if r.err != nil {
-			if firstErr == nil {
-				firstErr = r.err
-			}
-			s.logger.Warn("multi-upstream partial failure",
-				"op", "GetLatest",
-				"user_id", userID,
-				"upstream_id", r.au.Upstream.ID,
-				"upstream_name", r.au.Upstream.Name,
-				"err", r.err,
-			)
-			continue
-		}
-		successCount++
-		for _, item := range r.val {
-			id := strings.TrimSpace(stringVal(item["Id"]))
-			if id != "" {
-				if _, dup := seenIDs[id]; dup {
-					continue
-				}
-				seenIDs[id] = struct{}{}
-			}
-			merged = append(merged, item)
-		}
-	}
-	if successCount == 0 {
-		return nil, firstErr
-	}
-
-	if len(merged) > 1 {
-		sort.SliceStable(merged, func(i, j int) bool {
-			ti := parseEmbyTimestamp(stringVal(merged[i]["DateCreated"]))
-			tj := parseEmbyTimestamp(stringVal(merged[j]["DateCreated"]))
-			return ti.After(tj)
-		})
-	}
-	if limit > 0 && len(merged) > limit {
-		merged = merged[:limit]
-	}
-	return merged, nil
+	return s.getSingleCatalogLatest(ctx, userID, dev, ipInfo, auths, query)
 }
 
 func (s *Service) fetchLatestSingle(
@@ -856,20 +801,20 @@ func (s *Service) fetchLatestSingle(
 				return nil, err
 			}
 		}
+		userstate.StripUpstreamUserDataMaps(res)
 		return res, nil
 	})
 	if err != nil {
 		return nil, err
 	}
 	out := cloneMapSlice(val.([]map[string]any))
-	for _, item := range out {
-		s.overlayItemUserData(ctx, userID, au.Account.AuthMode, item)
-	}
+	s.overlayItemMapsUserData(ctx, userID, out)
 	return out, nil
 }
 
-// GetResume queries upstream /Users/{uid}/Items/Resume and rewrites virtual IDs.
-// Supports ParentId=VirtualLibraryID and concurrent multi-upstream fan-out with deduplication.
+// GetResume serves /Users/{uid}/Items/Resume and /Items/Resume strictly from Relay's local
+// SQLite playback_history for userID (never proxying upstream Resume, supporting non-primary
+// exclusive items and offline upstreams).
 func (s *Service) GetResume(
 	ctx context.Context,
 	userID string,
@@ -877,92 +822,15 @@ func (s *Service) GetResume(
 	ipInfo clientip.Info,
 	query url.Values,
 ) (map[string]any, error) {
-	auths, err := s.listEnabledAuthorizedUpstreams(ctx, userID)
-	if err != nil {
-		return nil, err
+	if dev != nil && dev.IsBlocked {
+		return nil, device.ErrDeviceBlocked
 	}
-	if len(auths) == 0 {
-		return nil, ErrNoAuthorizedUpstream
+	us := s.UserState()
+	if us == nil {
+		return map[string]any{"Items": []any{}, "TotalRecordCount": 0, "StartIndex": 0}, nil
 	}
-
-	if parentID := findQueryValueCI(query, "ParentId"); parentID != "" {
-		if vl, vlErr := s.store.GetVirtualLibrary(ctx, parentID); vlErr == nil && vl != nil {
-			if !vl.Enabled || vl.Hidden || !userAllowedForVirtualLibrary(*vl, userID) {
-				return nil, metadata.ErrItemUnauthorized
-			}
-			targets, err := s.resolveAuthorizedTargetsForVirtualLibrary(ctx, userID, *vl, auths)
-			if err != nil {
-				return nil, err
-			}
-			startIndex, limit := parsePaginationParams(query)
-			if len(targets) == 0 {
-				return map[string]any{"Items": []any{}, "TotalRecordCount": 0, "StartIndex": startIndex}, nil
-			}
-			sanitizedQ, _ := sanitizeForwardQuery(query)
-			perQ := buildFanoutPageQuery(sanitizedQ, startIndex, limit)
-			ensureFieldsInQuery(perQ, "ProviderIds", "OriginalTitle")
-			results := fanoutTargets(ctx, targets, func(subCtx context.Context, tgt authorizedLibraryTarget) (map[string]any, error) {
-				q := cloneQuery(perQ)
-				deleteQueryKeyCI(q, "ParentId")
-				q.Set("ParentId", tgt.UpstreamLibraryID)
-				return s.fetchResumeSingle(subCtx, userID, dev, ipInfo, tgt.AU, q)
-			})
-			return s.mergeTargetQueryResults("GetResume", userID, results, "Items", startIndex, limit, func(items []any) {
-				sort.SliceStable(items, func(i, j int) bool {
-					return itemLastPlayedTime(items[i]).After(itemLastPlayedTime(items[j]))
-				})
-			}, true)
-		}
-		if s.hasDiscoveredLibrariesForAuths(ctx, auths) {
-			return nil, metadata.ErrItemNotFound
-		}
-	} else if s.hasDiscoveredLibrariesForAuths(ctx, auths) {
-		targets, err := s.resolveAllAuthorizedMappedTargets(ctx, userID, auths)
-		if err != nil {
-			return nil, err
-		}
-		startIndex, limit := parsePaginationParams(query)
-		if len(targets) == 0 {
-			return map[string]any{"Items": []any{}, "TotalRecordCount": 0, "StartIndex": startIndex}, nil
-		}
-		targets = s.collapseAuthorizedTargets(ctx, targets)
-		sanitizedQ, _ := sanitizeForwardQuery(query)
-		perQ := buildFanoutPageQuery(sanitizedQ, startIndex, limit)
-		ensureFieldsInQuery(perQ, "ProviderIds", "OriginalTitle")
-		results := fanoutTargets(ctx, targets, func(subCtx context.Context, tgt authorizedLibraryTarget) (map[string]any, error) {
-			q := cloneQuery(perQ)
-			deleteQueryKeyCI(q, "ParentId")
-			if tgt.UpstreamLibraryID != "" {
-				q.Set("ParentId", tgt.UpstreamLibraryID)
-			}
-			return s.fetchResumeSingle(subCtx, userID, dev, ipInfo, tgt.AU, q)
-		})
-		return s.mergeTargetQueryResults("GetResume", userID, results, "Items", startIndex, limit, func(items []any) {
-			sort.SliceStable(items, func(i, j int) bool {
-				return itemLastPlayedTime(items[i]).After(itemLastPlayedTime(items[j]))
-			})
-		}, true)
-	}
-
-	au, upstreamQuery, _, isPinned, err := s.prepareUpstreamQuery(ctx, auths, nil, query, []string{"ParentId"}, false)
-	if err != nil {
-		return nil, err
-	}
-	if len(auths) == 1 || isPinned {
-		return s.fetchResumeSingle(ctx, userID, dev, ipInfo, au, upstreamQuery)
-	}
-
-	startIndex, limit := parsePaginationParams(upstreamQuery)
-	perUpQuery := buildFanoutPageQuery(upstreamQuery, startIndex, limit)
-	ensureFieldsInQuery(perUpQuery, "ProviderIds", "OriginalTitle")
-	results := fanoutUpstreams(ctx, auths, func(subCtx context.Context, target storage.AuthorizedUpstream) (map[string]any, error) {
-		return s.fetchResumeSingle(subCtx, userID, dev, ipInfo, target, cloneQuery(perUpQuery))
-	})
-	return s.mergeFanoutQueryResults("GetResume", userID, results, "Items", startIndex, limit, func(items []any) {
-		sort.SliceStable(items, func(i, j int) bool {
-			return itemLastPlayedTime(items[i]).After(itemLastPlayedTime(items[j]))
-		})
-	}, true)
+	q := userstate.ParseResumeQuery(query, s.serverID)
+	return us.ListResume(ctx, userID, q)
 }
 
 func (s *Service) fetchResumeSingle(
@@ -994,6 +862,7 @@ func (s *Service) fetchResumeSingle(
 		if err := s.mapper.RewriteQueryResult(loadCtx, callAU.Upstream.ID, s.serverID, res); err != nil {
 			return nil, err
 		}
+		userstate.StripUpstreamQueryResult(res)
 		return res, nil
 	})
 	if err != nil {
@@ -1026,9 +895,10 @@ func (s *Service) GetSeasons(
 	if err != nil {
 		return nil, err
 	}
-	ordered := sortMappingsByHealthAndPriority(seriesMappings)
+	// Single Catalog: prefer Primary Catalog if mapped there (avoiding unnecessary multi-upstream
+	// fan-out during normal TV browsing), while seamlessly serving exclusive non-primary series.
+	ordered := prioritizePrimaryCatalog(seriesMappings)
 	upstreamQuery, _ := sanitizeForwardQuery(query)
-	startIndex, limit := parsePaginationParams(upstreamQuery)
 
 	fetchOne := func(subCtx context.Context, mp metadata.ResolvedMapping, q url.Values) (map[string]any, error) {
 		au := mp.Authorized
@@ -1039,12 +909,15 @@ func (s *Service) GetSeasons(
 		val, err := s.cachedDo(subCtx, cacheKey, seasonsCacheTTL, func(loadCtx context.Context) (any, error) {
 			var res map[string]any
 			callAU := au
-			if err := s.callWithAuthRetry(loadCtx, dev, &callAU, ipInfo, func(cc upstream.CallContext) error {
-				var callErr error
-				res, callErr = s.upClient.GetShowSeasons(loadCtx, cc, mp.UpstreamItemID, q)
-				return callErr
-			}); err != nil {
-				return nil, err
+			callStart := time.Now()
+			callErr := s.callWithAuthRetry(loadCtx, dev, &callAU, ipInfo, func(cc upstream.CallContext) error {
+				var innerErr error
+				res, innerErr = s.upClient.GetShowSeasons(loadCtx, cc, mp.UpstreamItemID, q)
+				return innerErr
+			})
+			s.recordPrimaryAPILatency(callAU.Upstream.ID, time.Since(callStart), callErr)
+			if callErr != nil {
+				return nil, callErr
 			}
 			if res == nil {
 				res = map[string]any{"Items": []any{}, "TotalRecordCount": 0}
@@ -1055,6 +928,7 @@ func (s *Service) GetSeasons(
 			}); err != nil {
 				return nil, err
 			}
+			userstate.StripUpstreamQueryResult(res)
 			return res, nil
 		})
 		if err != nil {
@@ -1065,83 +939,28 @@ func (s *Service) GetSeasons(
 		return out, nil
 	}
 
-	if len(ordered) == 1 {
-		return fetchOne(ctx, ordered[0], cloneQuery(upstreamQuery))
-	}
-
-	perQ := buildFanoutPageQuery(upstreamQuery, startIndex, limit)
-	type seasonRes struct {
-		mp  metadata.ResolvedMapping
-		val map[string]any
-		err error
-	}
-	results := make([]seasonRes, len(ordered))
-	var wg sync.WaitGroup
-	for i, mp := range ordered {
-		results[i].mp = mp
-		wg.Add(1)
-		go func(idx int, m metadata.ResolvedMapping) {
-			defer wg.Done()
-			subCtx, cancel := context.WithTimeout(ctx, fanoutTimeoutForUpstream(m.Authorized.Upstream))
-			defer cancel()
-			val, err := fetchOne(subCtx, m, cloneQuery(perQ))
-			results[idx].val = val
-			results[idx].err = err
-		}(i, mp)
-	}
-	wg.Wait()
-
-	var (
-		successCount int
-		firstErr     error
-	)
-	merged := make([]any, 0)
-	seen := make(map[string]struct{})
-	for _, r := range results {
-		if r.err != nil {
-			if firstErr == nil {
-				firstErr = r.err
-			}
-			s.logger.Warn("GetSeasons partial failure",
-				"user_id", userID,
-				"series_id", virtualSeriesID,
-				"upstream_id", r.mp.Authorized.Upstream.ID,
-				"err", r.err,
-			)
-			continue
+	var firstErr error
+	for _, mp := range ordered {
+		res, err := fetchOne(ctx, mp, cloneQuery(upstreamQuery))
+		if err == nil {
+			return res, nil
 		}
-		successCount++
-		if r.val == nil {
-			continue
+		if firstErr == nil {
+			firstErr = err
 		}
-		rawItems, _ := r.val["Items"].([]any)
-		for _, elem := range rawItems {
-			id := extractMergedItemID(elem, "Items")
-			if id != "" {
-				if _, dup := seen[id]; dup {
-					continue
-				}
-				seen[id] = struct{}{}
-			}
-			merged = append(merged, elem)
-		}
+		s.logger.Warn("GetSeasons upstream failover",
+			"user_id", userID,
+			"series_id", virtualSeriesID,
+			"upstream_id", mp.Authorized.Upstream.ID,
+			"err", err,
+		)
 	}
-	if successCount == 0 {
-		return nil, firstErr
-	}
-
-	sortMergedItems(merged, "IndexNumber", false)
-	paged := sliceAny(merged, startIndex, limit)
-	return map[string]any{
-		"Items":            paged,
-		"TotalRecordCount": len(merged),
-		"StartIndex":       startIndex,
-	}, nil
+	return nil, firstErr
 }
 
-// GetEpisodes resolves virtualSeriesID (and optional virtual SeasonId) across ALL authorized
-// upstreams holding that series, merges and deduplicates episodes into unified persistent virtual
-// Episode IDs, and sorts globally by (SeasonNumber, EpisodeNumber).
+// GetEpisodes resolves virtualSeriesID (and optional virtual SeasonId) against the Primary Catalog
+// upstream when available (or the series's mapped source for exclusive non-primary items), with
+// failover across authorized mappings and no multi-upstream fan-out during normal browsing.
 func (s *Service) GetEpisodes(
 	ctx context.Context,
 	userID string,
@@ -1161,7 +980,7 @@ func (s *Service) GetEpisodes(
 	if err != nil {
 		return nil, err
 	}
-	ordered := sortMappingsByHealthAndPriority(seriesMappings)
+	ordered := prioritizePrimaryCatalog(seriesMappings)
 
 	seasonParam := findQueryValueCI(query, "SeasonId")
 	seasonUpByUpID := make(map[string]string)
@@ -1189,10 +1008,6 @@ func (s *Service) GetEpisodes(
 	}
 
 	sanitizedQ, _ := sanitizeForwardQuery(query)
-	startIndex, limit := parsePaginationParams(sanitizedQ)
-	sortBy := findQueryValueCI(sanitizedQ, "SortBy")
-	sortOrder := strings.ToLower(findQueryValueCI(sanitizedQ, "SortOrder"))
-	desc := sortOrder == "descending" || sortOrder == "desc"
 
 	fetchOne := func(subCtx context.Context, mp metadata.ResolvedMapping, q url.Values) (map[string]any, error) {
 		au := mp.Authorized
@@ -1209,12 +1024,15 @@ func (s *Service) GetEpisodes(
 		val, err := s.cachedDo(subCtx, cacheKey, itemsCacheTTL, func(loadCtx context.Context) (any, error) {
 			var res map[string]any
 			callAU := au
-			if err := s.callWithAuthRetry(loadCtx, dev, &callAU, ipInfo, func(cc upstream.CallContext) error {
-				var callErr error
-				res, callErr = s.upClient.GetShowEpisodes(loadCtx, cc, mp.UpstreamItemID, q)
-				return callErr
-			}); err != nil {
-				return nil, err
+			callStart := time.Now()
+			callErr := s.callWithAuthRetry(loadCtx, dev, &callAU, ipInfo, func(cc upstream.CallContext) error {
+				var innerErr error
+				res, innerErr = s.upClient.GetShowEpisodes(loadCtx, cc, mp.UpstreamItemID, q)
+				return innerErr
+			})
+			s.recordPrimaryAPILatency(callAU.Upstream.ID, time.Since(callStart), callErr)
+			if callErr != nil {
+				return nil, callErr
 			}
 			if res == nil {
 				res = map[string]any{"Items": []any{}, "TotalRecordCount": 0}
@@ -1226,6 +1044,7 @@ func (s *Service) GetEpisodes(
 			}); err != nil {
 				return nil, err
 			}
+			userstate.StripUpstreamQueryResult(res)
 			return res, nil
 		})
 		if err != nil {
@@ -1236,87 +1055,28 @@ func (s *Service) GetEpisodes(
 		return out, nil
 	}
 
-	if len(ordered) == 1 {
-		return fetchOne(ctx, ordered[0], cloneQuery(sanitizedQ))
-	}
-
-	perQ := buildFanoutPageQuery(sanitizedQ, startIndex, limit)
-	ensureFieldsInQuery(perQ, "ProviderIds", "OriginalTitle", "Overview")
-	type epRes struct {
-		mp  metadata.ResolvedMapping
-		val map[string]any
-		err error
-	}
-	results := make([]epRes, len(ordered))
-	var wg sync.WaitGroup
-	for i, mp := range ordered {
-		results[i].mp = mp
-		wg.Add(1)
-		go func(idx int, m metadata.ResolvedMapping) {
-			defer wg.Done()
-			subCtx, cancel := context.WithTimeout(ctx, fanoutTimeoutForUpstream(m.Authorized.Upstream))
-			defer cancel()
-			val, err := fetchOne(subCtx, m, cloneQuery(perQ))
-			results[idx].val = val
-			results[idx].err = err
-		}(i, mp)
-	}
-	wg.Wait()
-
-	var (
-		successCount int
-		firstErr     error
-	)
-	merged := make([]any, 0)
-	seen := make(map[string]struct{})
-	for _, r := range results {
-		if r.err != nil {
-			if firstErr == nil {
-				firstErr = r.err
-			}
-			s.logger.Warn("GetEpisodes partial failure",
-				"user_id", userID,
-				"series_id", virtualSeriesID,
-				"upstream_id", r.mp.Authorized.Upstream.ID,
-				"err", r.err,
-			)
-			continue
+	var firstErr error
+	for _, mp := range ordered {
+		res, err := fetchOne(ctx, mp, cloneQuery(sanitizedQ))
+		if err == nil {
+			return res, nil
 		}
-		successCount++
-		if r.val == nil {
-			continue
+		if firstErr == nil {
+			firstErr = err
 		}
-		rawItems, _ := r.val["Items"].([]any)
-		for _, elem := range rawItems {
-			id := extractMergedItemID(elem, "Items")
-			if id != "" {
-				if _, dup := seen[id]; dup {
-					continue
-				}
-				seen[id] = struct{}{}
-			}
-			merged = append(merged, elem)
-		}
+		s.logger.Warn("GetEpisodes upstream failover",
+			"user_id", userID,
+			"series_id", virtualSeriesID,
+			"upstream_id", mp.Authorized.Upstream.ID,
+			"err", err,
+		)
 	}
-	if successCount == 0 {
-		return nil, firstErr
-	}
-
-	effectiveSort := sortBy
-	if effectiveSort == "" {
-		effectiveSort = "ParentIndexNumber"
-	}
-	sortMergedItems(merged, effectiveSort, desc)
-	paged := sliceAny(merged, startIndex, limit)
-	return map[string]any{
-		"Items":            paged,
-		"TotalRecordCount": len(merged),
-		"StartIndex":       startIndex,
-	}, nil
+	return nil, firstErr
 }
 
-// GetNextUp queries upstream /Shows/NextUp, supporting ParentId=VirtualLibraryID and translating
-// optional virtual SeriesId params with deduplicated multi-upstream fan-out.
+// GetNextUp computes /Shows/NextUp strictly from Relay's local per-user watch history,
+// fetching episode order on demand for watched series only (never full-library scan and
+// never inheriting upstream NextUp state), with automatic local snapshot fallback when offline.
 func (s *Service) GetNextUp(
 	ctx context.Context,
 	userID string,
@@ -1324,80 +1084,41 @@ func (s *Service) GetNextUp(
 	ipInfo clientip.Info,
 	query url.Values,
 ) (map[string]any, error) {
-	auths, err := s.listEnabledAuthorizedUpstreams(ctx, userID)
+	if dev != nil && dev.IsBlocked {
+		return nil, device.ErrDeviceBlocked
+	}
+	us := s.UserState()
+	if us == nil {
+		return map[string]any{"Items": []any{}, "TotalRecordCount": 0, "StartIndex": 0}, nil
+	}
+	q := userstate.ParseNextUpQuery(query, s.serverID)
+	q.FetchSeriesEpisodes = func(fCtx context.Context, uid, seriesVID string) ([]map[string]any, error) {
+		return s.fetchSeriesEpisodesForNextUp(fCtx, uid, dev, ipInfo, seriesVID)
+	}
+	return us.ListNextUp(ctx, userID, q)
+}
+
+func (s *Service) fetchSeriesEpisodesForNextUp(
+	ctx context.Context,
+	userID string,
+	dev *storage.Device,
+	ipInfo clientip.Info,
+	seriesVID string,
+) ([]map[string]any, error) {
+	q := url.Values{}
+	q.Set("Fields", "Overview,PremiereDate,ProviderIds,DateCreated,SortName")
+	res, err := s.GetEpisodes(ctx, userID, dev, ipInfo, seriesVID, q)
 	if err != nil {
 		return nil, err
 	}
-	if len(auths) == 0 {
-		return nil, ErrNoAuthorizedUpstream
-	}
-
-	if parentID := findQueryValueCI(query, "ParentId"); parentID != "" {
-		if vl, vlErr := s.store.GetVirtualLibrary(ctx, parentID); vlErr == nil && vl != nil {
-			if !vl.Enabled || vl.Hidden || !userAllowedForVirtualLibrary(*vl, userID) {
-				return nil, metadata.ErrItemUnauthorized
-			}
-			targets, err := s.resolveAuthorizedTargetsForVirtualLibrary(ctx, userID, *vl, auths)
-			if err != nil {
-				return nil, err
-			}
-			startIndex, limit := parsePaginationParams(query)
-			if len(targets) == 0 {
-				return map[string]any{"Items": []any{}, "TotalRecordCount": 0, "StartIndex": startIndex}, nil
-			}
-			sanitizedQ, _ := sanitizeForwardQuery(query)
-			perQ := buildFanoutPageQuery(sanitizedQ, startIndex, limit)
-			ensureFieldsInQuery(perQ, "ProviderIds", "OriginalTitle")
-			results := fanoutTargets(ctx, targets, func(subCtx context.Context, tgt authorizedLibraryTarget) (map[string]any, error) {
-				q := cloneQuery(perQ)
-				deleteQueryKeyCI(q, "ParentId")
-				q.Set("ParentId", tgt.UpstreamLibraryID)
-				return s.fetchNextUpSingle(subCtx, userID, dev, ipInfo, tgt.AU, q)
-			})
-			return s.mergeTargetQueryResults("GetNextUp", userID, results, "Items", startIndex, limit, nil, true)
+	rawItems, _ := res["Items"].([]any)
+	out := make([]map[string]any, 0, len(rawItems))
+	for _, elem := range rawItems {
+		if m, ok := elem.(map[string]any); ok && m != nil {
+			out = append(out, m)
 		}
-		if s.hasDiscoveredLibrariesForAuths(ctx, auths) {
-			return nil, metadata.ErrItemNotFound
-		}
-	} else if findQueryValueCI(query, "SeriesId") == "" && s.hasDiscoveredLibrariesForAuths(ctx, auths) {
-		targets, err := s.resolveAllAuthorizedMappedTargets(ctx, userID, auths)
-		if err != nil {
-			return nil, err
-		}
-		startIndex, limit := parsePaginationParams(query)
-		if len(targets) == 0 {
-			return map[string]any{"Items": []any{}, "TotalRecordCount": 0, "StartIndex": startIndex}, nil
-		}
-		targets = s.collapseAuthorizedTargets(ctx, targets)
-		sanitizedQ, _ := sanitizeForwardQuery(query)
-		perQ := buildFanoutPageQuery(sanitizedQ, startIndex, limit)
-		ensureFieldsInQuery(perQ, "ProviderIds", "OriginalTitle")
-		results := fanoutTargets(ctx, targets, func(subCtx context.Context, tgt authorizedLibraryTarget) (map[string]any, error) {
-			q := cloneQuery(perQ)
-			deleteQueryKeyCI(q, "ParentId")
-			if tgt.UpstreamLibraryID != "" {
-				q.Set("ParentId", tgt.UpstreamLibraryID)
-			}
-			return s.fetchNextUpSingle(subCtx, userID, dev, ipInfo, tgt.AU, q)
-		})
-		return s.mergeTargetQueryResults("GetNextUp", userID, results, "Items", startIndex, limit, nil, true)
 	}
-
-	au, upstreamQuery, _, isPinned, err := s.prepareUpstreamQuery(ctx, auths, nil, query, []string{"ParentId", "SeriesId"}, false)
-	if err != nil {
-		return nil, err
-	}
-	if len(auths) == 1 || isPinned {
-		return s.fetchNextUpSingle(ctx, userID, dev, ipInfo, au, upstreamQuery)
-	}
-
-	startIndex, limit := parsePaginationParams(upstreamQuery)
-	perUpQuery := buildFanoutPageQuery(upstreamQuery, startIndex, limit)
-	ensureFieldsInQuery(perUpQuery, "ProviderIds", "OriginalTitle")
-	results := fanoutUpstreams(ctx, auths, func(subCtx context.Context, target storage.AuthorizedUpstream) (map[string]any, error) {
-		return s.fetchNextUpSingle(subCtx, userID, dev, ipInfo, target, cloneQuery(perUpQuery))
-	})
-	return s.mergeFanoutQueryResults("GetNextUp", userID, results, "Items", startIndex, limit, nil, true)
+	return out, nil
 }
 
 func (s *Service) fetchNextUpSingle(
@@ -1429,6 +1150,7 @@ func (s *Service) fetchNextUpSingle(
 		if err := s.mapper.RewriteQueryResult(loadCtx, callAU.Upstream.ID, s.serverID, res); err != nil {
 			return nil, err
 		}
+		userstate.StripUpstreamQueryResult(res)
 		return res, nil
 	})
 	if err != nil {
@@ -1439,8 +1161,8 @@ func (s *Service) fetchNextUpSingle(
 	return out, nil
 }
 
-// GetSearchHints queries upstream /Search/Hints and deduplicates returned SearchHints across
-// upstreams into unified persistent virtual IDs. Supports ParentId=VirtualLibraryID.
+// GetSearchHints executes realtime federated /Search/Hints across authorized upstreams
+// with Grace Period fast return, canonical deduplication, relevance ranking, and caching.
 func (s *Service) GetSearchHints(
 	ctx context.Context,
 	userID string,
@@ -1457,68 +1179,20 @@ func (s *Service) GetSearchHints(
 	}
 
 	if parentID := findQueryValueCI(query, "ParentId"); parentID != "" {
-		if vl, vlErr := s.store.GetVirtualLibrary(ctx, parentID); vlErr == nil && vl != nil {
-			if !vl.Enabled || vl.Hidden || !userAllowedForVirtualLibrary(*vl, userID) {
-				return nil, metadata.ErrItemUnauthorized
-			}
-			targets, err := s.resolveAuthorizedTargetsForVirtualLibrary(ctx, userID, *vl, auths)
-			if err != nil {
-				return nil, err
-			}
-			startIndex, limit := parsePaginationParams(query)
-			if len(targets) == 0 {
-				return map[string]any{"SearchHints": []any{}, "TotalRecordCount": 0}, nil
-			}
+		parentMappings, mapErr := s.resolveAuthorizedItemMappings(ctx, userID, parentID, auths)
+		if errors.Is(mapErr, metadata.ErrItemUnauthorized) {
+			return nil, metadata.ErrItemUnauthorized
+		}
+		if mapErr == nil && len(parentMappings) > 0 {
+			ordered := prioritizePrimaryCatalog(parentMappings)
 			sanitizedQ, _ := sanitizeForwardQuery(query)
-			perQ := buildFanoutPageQuery(sanitizedQ, startIndex, limit)
-			results := fanoutTargets(ctx, targets, func(subCtx context.Context, tgt authorizedLibraryTarget) (map[string]any, error) {
-				q := cloneQuery(perQ)
-				deleteQueryKeyCI(q, "ParentId")
-				q.Set("ParentId", tgt.UpstreamLibraryID)
-				return s.fetchSearchHintsSingle(subCtx, userID, dev, ipInfo, tgt.AU, q)
-			})
-			return s.mergeTargetQueryResults("GetSearchHints", userID, results, "SearchHints", startIndex, limit, nil, false)
+			deleteQueryKeyCI(sanitizedQ, "ParentId")
+			sanitizedQ.Set("ParentId", ordered[0].UpstreamItemID)
+			return s.fetchSearchHintsSingle(ctx, userID, dev, ipInfo, ordered[0].Authorized, sanitizedQ)
 		}
-		if s.hasDiscoveredLibrariesForAuths(ctx, auths) {
-			return nil, metadata.ErrItemNotFound
-		}
-	} else if s.hasDiscoveredLibrariesForAuths(ctx, auths) {
-		targets, err := s.resolveAllAuthorizedMappedTargets(ctx, userID, auths)
-		if err != nil {
-			return nil, err
-		}
-		startIndex, limit := parsePaginationParams(query)
-		if len(targets) == 0 {
-			return map[string]any{"SearchHints": []any{}, "TotalRecordCount": 0}, nil
-		}
-		targets = s.collapseAuthorizedTargets(ctx, targets)
-		sanitizedQ, _ := sanitizeForwardQuery(query)
-		perQ := buildFanoutPageQuery(sanitizedQ, startIndex, limit)
-		results := fanoutTargets(ctx, targets, func(subCtx context.Context, tgt authorizedLibraryTarget) (map[string]any, error) {
-			q := cloneQuery(perQ)
-			deleteQueryKeyCI(q, "ParentId")
-			if tgt.UpstreamLibraryID != "" {
-				q.Set("ParentId", tgt.UpstreamLibraryID)
-			}
-			return s.fetchSearchHintsSingle(subCtx, userID, dev, ipInfo, tgt.AU, q)
-		})
-		return s.mergeTargetQueryResults("GetSearchHints", userID, results, "SearchHints", startIndex, limit, nil, false)
 	}
 
-	au, upstreamQuery, _, isPinned, err := s.prepareUpstreamQuery(ctx, auths, nil, query, []string{"ParentId"}, false)
-	if err != nil {
-		return nil, err
-	}
-	if len(auths) == 1 || isPinned {
-		return s.fetchSearchHintsSingle(ctx, userID, dev, ipInfo, au, upstreamQuery)
-	}
-
-	startIndex, limit := parsePaginationParams(upstreamQuery)
-	perUpQuery := buildFanoutPageQuery(upstreamQuery, startIndex, limit)
-	results := fanoutUpstreams(ctx, auths, func(subCtx context.Context, target storage.AuthorizedUpstream) (map[string]any, error) {
-		return s.fetchSearchHintsSingle(subCtx, userID, dev, ipInfo, target, cloneQuery(perUpQuery))
-	})
-	return s.mergeFanoutQueryResults("GetSearchHints", userID, results, "SearchHints", startIndex, limit, nil, false)
+	return s.searchHintsFederated(ctx, userID, dev, ipInfo, auths, nil, query)
 }
 
 func (s *Service) fetchSearchHintsSingle(
@@ -1550,12 +1224,15 @@ func (s *Service) fetchSearchHintsSingle(
 		if err := s.mapper.RewriteSearchHints(loadCtx, callAU.Upstream.ID, res); err != nil {
 			return nil, err
 		}
+		userstate.StripUpstreamQueryResult(res)
 		return res, nil
 	})
 	if err != nil {
 		return nil, err
 	}
-	return cloneMap(val.(map[string]any)), nil
+	out := cloneMap(val.(map[string]any))
+	s.overlayQueryResultUserData(ctx, userID, au.Account.AuthMode, out)
+	return out, nil
 }
 
 // ResolvePlayback resolves authorized upstreams for virtualItemID, schedules an eligible source,
@@ -1610,8 +1287,7 @@ func (s *Service) resolvePlayback(
 		return nil, device.ErrDeviceBlocked
 	}
 
-	// 1. Resolve authorized mappings for virtualItemID strictly for userID (enforcing upstream,
-	// library scope, and Virtual Library access boundaries).
+	// 1. Resolve authorized mappings for virtualItemID strictly for userID.
 	auths, err := s.store.ListAuthorizedUpstreamsForUser(ctx, userID)
 	if err != nil {
 		return nil, err
@@ -1622,23 +1298,23 @@ func (s *Service) resolvePlayback(
 	}
 
 	requestedVirtualMSID := extractRequestedMediaSourceID(query, reqBody)
+	// Resolve sibling copies across playback_enabled upstreams (10m TTL cached) so both Smart Auto
+	// and multi-source MediaSources dropdown stay complete.
+	if expanded, resErr := s.ResolveCrossUpstreamSources(ctx, userID, dev, ipInfo, virtualItemID, auths); resErr == nil && len(expanded) > 0 {
+		mappings = expanded
+	}
 	var requestedMSRec *storage.MediaSourceRecord
-	var pinnedMapping *metadata.ResolvedMapping
+	var requestedMSMapping *metadata.ResolvedMapping
 	if requestedVirtualMSID != "" {
 		if msRec, msErr := s.store.GetMediaSourceByID(ctx, requestedVirtualMSID); msErr == nil && msRec.VirtualItemID == virtualItemID {
 			requestedMSRec = msRec
-			// Authorize strictly against the exact (upstream_id, upstream_item_id) mapping before
-			// mutating or releasing any existing playback session.
 			for i := range mappings {
 				if mappings[i].Authorized.Upstream.ID == msRec.UpstreamID &&
 					mappings[i].UpstreamItemID == msRec.UpstreamItemID {
 					mCopy := mappings[i]
-					pinnedMapping = &mCopy
+					requestedMSMapping = &mCopy
 					break
 				}
-			}
-			if pinnedMapping == nil {
-				return nil, metadata.ErrItemUnauthorized
 			}
 		}
 	}
@@ -1658,89 +1334,80 @@ func (s *Service) resolvePlayback(
 		devAuthByAcc[da.UpstreamAccountID] = &da
 	}
 
-	// Only release an unused 'reserved' session for the exact same (user, device, item) AFTER
-	// validating that the requested replacement source belongs to an authorized, enabled,
-	// non-offline target mapping and authorized device.
-	if requestedMSRec != nil && pinnedMapping != nil && s.sessMgr != nil {
-		au := pinnedMapping.Authorized
-		da := devAuthByAcc[au.Account.ID]
-		targetBasicOK := au.Permission.Enabled && au.Permission.CanPlayback &&
-			(!requireDownload || au.Permission.CanDownload) &&
-			au.Upstream.Enabled && au.Account.Enabled &&
-			au.Account.Status != "disabled" && au.Account.Status != "auth_failed" && au.Account.Status != "token_expired" &&
-			au.Health.Status != "offline" &&
-			(da == nil || (da.Status != "unauthorized" && da.Status != "revoked"))
-		if targetBasicOK {
-			filtered := activeSessions[:0]
-			for _, ps := range activeSessions {
-				if ps.State == "reserved" && ps.BytesSent == 0 &&
-					ps.UserID == userID && ps.DeviceID == dev.ID &&
-					ps.VirtualItemID == virtualItemID &&
-					ps.VirtualMediaSourceID != requestedMSRec.ID {
-					if termErr := s.sessMgr.TerminateByUser(ctx, ps.ID, userID); termErr == nil {
-						continue
-					}
-				}
-				filtered = append(filtered, ps)
-			}
-			activeSessions = filtered
-		}
+	// SenPlayer re-POSTs PlaybackInfo for the same item. Do not terminate the live session
+	// (that 410s the in-flight PlaySessionId). Omit it from Smart Auto quota counts so a
+	// reuse/replace can proceed, and pin scheduling to the existing upstream to avoid
+	// flipping 1111 → uhd between the two POSTs.
+	var reuseSess *storage.PlaybackSession
+	if !requireDownload {
+		reuseSess = findLiveItemSession(activeSessions, userID, dev.ID, virtualItemID)
 	}
 	upActive := make(map[string]int, len(activeSessions))
 	accActive := make(map[string]int, len(activeSessions))
 	for _, ps := range activeSessions {
+		if reuseSess != nil && ps.ID == reuseSess.ID {
+			continue
+		}
 		upActive[ps.UpstreamID]++
 		accActive[ps.UpstreamAccountID]++
 	}
 
 	storedSources, _ := s.store.ListMediaSourcesByVirtualItemID(ctx, virtualItemID)
-	bestBitrateByPair := make(map[string]int64)
-	bestHeightByPair := make(map[string]int)
+	bestRecByPair := make(map[string]storage.MediaSourceRecord)
 	for _, ms := range storedSources {
 		pairKey := ms.UpstreamID + ":" + ms.UpstreamItemID
-		if ms.Bitrate > bestBitrateByPair[pairKey] {
-			bestBitrateByPair[pairKey] = ms.Bitrate
-		}
-		if ms.Height > bestHeightByPair[pairKey] {
-			bestHeightByPair[pairKey] = ms.Height
+		cur, ok := bestRecByPair[pairKey]
+		if !ok || ms.Height > cur.Height || (ms.Height == cur.Height && ms.Bitrate > cur.Bitrate) {
+			bestRecByPair[pairKey] = ms
 		}
 	}
 
 	candidateMappings := mappings
 	pinnedUpstreamID := ""
-	if pinnedMapping != nil {
-		candidateMappings = []metadata.ResolvedMapping{*pinnedMapping}
-		pinnedUpstreamID = pinnedMapping.Authorized.Upstream.ID
+	if requestedMSMapping != nil && requestedMSMapping.Authorized.Upstream.PlaybackEnabled {
+		candidateMappings = []metadata.ResolvedMapping{*requestedMSMapping}
+		pinnedUpstreamID = requestedMSMapping.Authorized.Upstream.ID
+	} else if reuseSess != nil && strings.TrimSpace(reuseSess.UpstreamID) != "" {
+		for i := range mappings {
+			if mappings[i].Authorized.Upstream.ID == reuseSess.UpstreamID {
+				mCopy := mappings[i]
+				candidateMappings = []metadata.ResolvedMapping{mCopy}
+				pinnedUpstreamID = reuseSess.UpstreamID
+				break
+			}
+		}
 	}
 
 	now := time.Now().UTC()
+	globalTransportMode := s.globalTransportDefaultMode(ctx)
 	candidates := make([]scheduler.Candidate, 0, len(candidateMappings))
 	for _, mp := range candidateMappings {
 		pairKey := mp.Authorized.Upstream.ID + ":" + mp.UpstreamItemID
-		dirElig, dirStatus := upstreamDirectRedirectHint(mp.Authorized.Upstream, s.globalTransportDefaultMode(ctx), now)
-		candidates = append(candidates, scheduler.Candidate{
-			Authorized:             mp.Authorized,
-			UpstreamItemID:         mp.UpstreamItemID,
-			DeviceAuth:             devAuthByAcc[mp.Authorized.Account.ID],
-			ActiveUpstreamSessions: upActive[mp.Authorized.Upstream.ID],
-			ActiveAccountSessions:  accActive[mp.Authorized.Account.ID],
-			Bitrate:                bestBitrateByPair[pairKey],
-			Height:                 bestHeightByPair[pairKey],
-			DirectRedirectEligible: dirElig,
-			DirectRedirectStatus:   dirStatus,
-		})
+		var recPtr *storage.MediaSourceRecord
+		if rec, ok := bestRecByPair[pairKey]; ok {
+			r := rec
+			recPtr = &r
+		}
+		candidates = append(candidates, buildSchedulerCandidate(
+			mp.Authorized,
+			mp.UpstreamItemID,
+			devAuthByAcc[mp.Authorized.Account.ID],
+			upActive[mp.Authorized.Upstream.ID],
+			accActive[mp.Authorized.Account.ID],
+			recPtr,
+			globalTransportMode,
+			now,
+		))
 	}
 
-	// 3 & 4. Evaluate scheduler constraints, query upstream PlaybackInfo, and fail over across
-	// alternate eligible upstreams when an upstream returns a runtime failure or empty sources.
-	policy := scheduler.Policy{
-		Mode:            scheduler.ModeAuto,
-		RequireDownload: requireDownload,
-	}
+	// 3 & 4. Evaluate Smart Auto scheduler constraints (or ModeSelect when user explicitly picked a
+	// MediaSourceId), query upstream PlaybackInfo, and fail over on auto-scheduled runtime failures.
+	policy := s.currentSchedulerPolicy(requireDownload)
 	if pinnedUpstreamID != "" {
 		policy = scheduler.Policy{
 			Mode:               scheduler.ModeSelect,
 			SelectedUpstreamID: pinnedUpstreamID,
+			Weights:            policy.Weights,
 			RequireDownload:    requireDownload,
 		}
 	}
@@ -1775,11 +1442,13 @@ func (s *Service) resolvePlayback(
 
 		upstreamQuery, upstreamBody := preparePlaybackRequest(query, reqBody, chosen.Upstream.ID, requestedMSRec)
 		var respMap map[string]any
+		pbStart := time.Now()
 		callErr := s.callWithAuthRetry(ctx, dev, &chosen, ipInfo, func(cc upstream.CallContext) error {
 			var innerErr error
 			respMap, innerErr = s.upClient.GetPlaybackInfo(ctx, cc, upstreamItemID, upstreamQuery, upstreamBody)
 			return innerErr
 		})
+		s.recordPrimaryAPILatency(chosen.Upstream.ID, time.Since(pbStart), callErr)
 		if callErr == nil {
 			if respMap == nil {
 				respMap = map[string]any{}
@@ -1794,8 +1463,6 @@ func (s *Service) resolvePlayback(
 		}
 
 		lastErr = callErr
-		// If the user explicitly pinned a specific upstream MediaSourceId, do not silently
-		// switch to a different upstream on failure.
 		if pinnedUpstreamID != "" || len(remaining) <= 1 {
 			return &PlaybackResolution{Decision: decision}, callErr
 		}
@@ -1858,18 +1525,13 @@ func (s *Service) resolvePlayback(
 	}
 
 	selected := rewritten[0]
-	if requestedVirtualMSID != "" {
-		matchedRequested := false
+	if requestedMSRec != nil && requestedMSRec.UpstreamID == chosen.Upstream.ID {
 		for _, item := range rewritten {
 			if item.rec.ID == requestedVirtualMSID ||
-				(requestedMSRec != nil && item.rec.UpstreamMediaSourceID == requestedMSRec.UpstreamMediaSourceID) {
+				item.rec.UpstreamMediaSourceID == requestedMSRec.UpstreamMediaSourceID {
 				selected = item
-				matchedRequested = true
 				break
 			}
-		}
-		if requestedMSRec != nil && !matchedRequested {
-			return &PlaybackResolution{Decision: decision}, errors.New("requested media source is no longer available on upstream")
 		}
 	}
 
@@ -1896,30 +1558,38 @@ func (s *Service) resolvePlayback(
 		ForwardRealIP: chosen.Upstream.ForwardRealIP,
 	})
 
-	// 7. Atomically reserve playback quota and bind playback session.
-	sess, err := s.sessMgr.CreateBoundSession(ctx, &storage.PlaybackSession{
-		UserID:                userID,
-		DeviceID:              dev.ID,
-		VirtualItemID:         virtualItemID,
-		VirtualMediaSourceID:  selected.rec.ID,
-		UpstreamID:            chosen.Upstream.ID,
-		UpstreamAccountID:     chosen.Account.ID,
-		UpstreamItemID:        upstreamItemID,
-		UpstreamMediaSourceID: selected.rec.UpstreamMediaSourceID,
-		UpstreamPlaySessionID: upstreamPlaySessionID,
-		StreamContainer:       selected.rec.Container,
-		ItemTitle:             itemTitle,
-		PlayMethod:            "DirectStream",
-		RuntimeTicks:          runtimeTicks,
-		Bitrate:               selected.rec.Bitrate,
-		ClientRealIP:          ipInfo.ClientRealIP,
-		RelayInboundIP:        ipInfo.RelayInboundIP,
-		ForwardedClientIP:     forwardedIP,
-		IPForwardStatus:       ipStatus,
-		RouteReason:           decision.Reason,
-	})
-	if err != nil {
-		return &PlaybackResolution{Decision: decision}, err
+	// 7. Reuse the live same-item session (SenPlayer double-POST) or atomically reserve a new one.
+	var sess *storage.PlaybackSession
+	if reuseSess != nil && reuseSess.UpstreamID == chosen.Upstream.ID &&
+		(requestedVirtualMSID == "" || requestedVirtualMSID == reuseSess.VirtualMediaSourceID || selected.rec.ID == reuseSess.VirtualMediaSourceID) {
+		sess = reuseSess
+		_ = s.sessMgr.TouchStreamActivity(ctx, sess.ID, 0)
+	} else {
+		bound, bindErr := s.sessMgr.CreateBoundSession(ctx, &storage.PlaybackSession{
+			UserID:                userID,
+			DeviceID:              dev.ID,
+			VirtualItemID:         virtualItemID,
+			VirtualMediaSourceID:  selected.rec.ID,
+			UpstreamID:            chosen.Upstream.ID,
+			UpstreamAccountID:     chosen.Account.ID,
+			UpstreamItemID:        upstreamItemID,
+			UpstreamMediaSourceID: selected.rec.UpstreamMediaSourceID,
+			UpstreamPlaySessionID: upstreamPlaySessionID,
+			StreamContainer:       selected.rec.Container,
+			ItemTitle:             itemTitle,
+			PlayMethod:            "DirectStream",
+			RuntimeTicks:          runtimeTicks,
+			Bitrate:               selected.rec.Bitrate,
+			ClientRealIP:          ipInfo.ClientRealIP,
+			RelayInboundIP:        ipInfo.RelayInboundIP,
+			ForwardedClientIP:     forwardedIP,
+			IPForwardStatus:       ipStatus,
+			RouteReason:           decision.Reason,
+		})
+		if bindErr != nil {
+			return &PlaybackResolution{Decision: decision}, bindErr
+		}
+		sess = bound
 	}
 	if boundURL := bindableUpstreamDirectURL(selected.rawDirectURL); boundURL != "" || len(selected.rawHeaders) > 0 {
 		s.sessMgr.SetUpstreamStreamBinding(sess.ID, boundURL, selected.rawHeaders)
@@ -1965,13 +1635,16 @@ func (s *Service) resolvePlayback(
 		}
 	}
 
+	if !requireDownload {
+		s.maybeInjectClientDirectURL(ctx, sess, dev, ipInfo, chosen, selected.ms, selected.rec, selected.rawHeaders)
+	}
+
 	// Include sanitized alternate MediaSources from other authorized upstreams holding the same
 	// deduplicated virtual item (probing missing upstreams concurrently with tight timeouts, and
 	// omitting the active PlaySessionId so selecting an alternate upstream binds cleanly).
 	if len(mappings) > 1 {
 		cachedStreams := s.probeAlternateMediaSources(ctx, userID, dev, ipInfo, virtualItemID, chosen.Upstream.ID, mappings, altMediaProbePlayCap)
-		// Compute unconstrained ModeAuto evaluations so alternate sources are ranked by real
-		// health/quota/quality even when the caller explicitly pinned one upstream (ModeSelect).
+		// Rank alternate sources by live Smart Auto scores.
 		_, evalByUp := s.evaluateItemMappingsForScheduler(ctx, dev, virtualItemID, mappings)
 		s.appendAlternateMediaSources(ctx, userID, virtualItemID, chosen.Upstream.ID, auths, evalByUp, cachedStreams, prefix, pbResp, seenMSIDs)
 	}
@@ -1984,8 +1657,14 @@ func (s *Service) resolvePlayback(
 	}, nil
 }
 
-// ForwardPlaybackEvent rewrites Relay virtual IDs in a playback event payload back to the bound
-// upstream item/media source/play session IDs and forwards it via ReportPlaying.
+// ForwardPlaybackEvent handles upstream session lifecycle signaling after Relay has recorded
+// the playback event locally.
+//
+// When user_state.upstream_state_sync is false (default):
+//   - Playing and Progress events are NEVER synced to upstream (personal progress stays strictly local).
+//   - Stopped events ONLY send a minimal protocol-only session-release notification (with PositionTicks: 0)
+//     when an upstream PlaySessionId was opened, so upstream concurrency/device slots are released cleanly
+//     without leaking or mutating upstream watch history/progress.
 func (s *Service) ForwardPlaybackEvent(
 	ctx context.Context,
 	sess *storage.PlaybackSession,
@@ -1997,6 +1676,40 @@ func (s *Service) ForwardPlaybackEvent(
 	if sess == nil {
 		return errors.New("playback session is required")
 	}
+
+	sub := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(subPath), "/"))
+	syncUpstream := false
+	if us := s.UserState(); us != nil {
+		syncUpstream = us.UpstreamStateSyncEnabled()
+	}
+
+	if !syncUpstream {
+		if sub != "stopped" {
+			return nil
+		}
+		if s.cacheStore != nil {
+			s.cacheStore.InvalidateUser(sess.UserID)
+		}
+		// Only release an explicitly issued upstream play session slot (with PositionTicks=0 so
+		// personal playback position is never written back to the upstream Emby account).
+		if strings.TrimSpace(sess.UpstreamPlaySessionID) == "" {
+			return nil
+		}
+		au, resolvedDev, err := s.resolveSessionUpstreamAndDevice(ctx, sess, dev)
+		if err != nil {
+			return err
+		}
+		releasePayload := map[string]any{
+			"ItemId":        sess.UpstreamItemID,
+			"MediaSourceId": sess.UpstreamMediaSourceID,
+			"PlaySessionId": sess.UpstreamPlaySessionID,
+			"PositionTicks": int64(0),
+		}
+		return s.callWithAuthRetry(ctx, resolvedDev, &au, ipInfo, func(cc upstream.CallContext) error {
+			return s.upClient.ReportPlaying(ctx, cc, "/Stopped", releasePayload)
+		})
+	}
+
 	au, resolvedDev, err := s.resolveSessionUpstreamAndDevice(ctx, sess, dev)
 	if err != nil {
 		return err
@@ -2024,15 +1737,94 @@ func (s *Service) ForwardPlaybackEvent(
 		return err
 	}
 
-	if s.cacheStore != nil && strings.EqualFold(strings.TrimPrefix(strings.TrimSpace(subPath), "/"), "stopped") {
+	if s.cacheStore != nil && sub == "stopped" {
 		s.cacheStore.InvalidateUser(sess.UserID)
 	}
 	return nil
 }
 
-// SetFavorite updates favorite status for virtualItemID in Relay's local store and syncs to
-// the authorized upstream (skipping upstream mutation for authorized_shared accounts to preserve
-// strict per-user isolation).
+// RecordDirectPlaybackEvent records a playback lifecycle event directly into Relay's local
+// UserState store for clients that report Progress/Stopped with ItemId (and optional MediaSourceId)
+// without a bound PlaySessionId (e.g. sessionless alternate-source direct streams).
+func (s *Service) RecordDirectPlaybackEvent(
+	ctx context.Context,
+	userID string,
+	dev *storage.Device,
+	virtualItemID string,
+	virtualMediaSourceID string,
+	subPath string,
+	posTicks int64,
+	isPaused bool,
+) error {
+	if dev != nil && dev.IsBlocked {
+		return device.ErrDeviceBlocked
+	}
+	if strings.TrimSpace(virtualItemID) == "" {
+		return metadata.ErrItemNotFound
+	}
+	chosen, err := s.resolvePrimaryAuthorizedMapping(ctx, userID, virtualItemID)
+	if err != nil {
+		return err
+	}
+	us := s.UserState()
+	if us == nil {
+		return nil
+	}
+
+	eventType := userstate.EventPlaying
+	switch strings.ToLower(strings.TrimPrefix(strings.TrimSpace(subPath), "/")) {
+	case "progress":
+		eventType = userstate.EventProgress
+	case "stopped":
+		eventType = userstate.EventStopped
+	}
+
+	upstreamID := chosen.Authorized.Upstream.ID
+	var editionTag string
+	if virtualMediaSourceID != "" && s.store != nil {
+		if ms, msErr := s.store.GetMediaSourceByID(ctx, virtualMediaSourceID); msErr == nil && ms != nil {
+			if ms.UpstreamID != "" {
+				upstreamID = ms.UpstreamID
+			}
+			editionTag = ms.EditionTag
+		}
+	}
+	deviceID := ""
+	if dev != nil {
+		deviceID = dev.ID
+	}
+	var runtimeTicks int64
+	if s.store != nil {
+		if vi, viErr := s.store.GetVirtualItem(ctx, virtualItemID); viErr == nil && vi != nil {
+			runtimeTicks = vi.RuntimeTicks
+			if editionTag == "" {
+				editionTag = vi.EditionTag
+			}
+		}
+	}
+
+	_, err = us.RecordPlaybackEvent(ctx, userstate.PlaybackEvent{
+		UserID:        userID,
+		GatewayItemID: virtualItemID,
+		DeviceID:      deviceID,
+		UpstreamID:    upstreamID,
+		MediaSourceID: virtualMediaSourceID,
+		EditionTag:    editionTag,
+		PositionTicks: posTicks,
+		RuntimeTicks:  runtimeTicks,
+		IsPaused:      isPaused,
+		EventType:     eventType,
+		OccurredAt:    time.Now().UTC(),
+	})
+	if err == nil && s.cacheStore != nil && eventType == userstate.EventStopped {
+		s.cacheStore.InvalidateUser(userID)
+	}
+	return err
+}
+
+// SetFavorite updates favorite status for virtualItemID strictly in Relay's local SQLite store
+// for userID. Unless user_state.upstream_state_sync is explicitly enabled, no upstream Emby
+// account is ever mutated, ensuring strict per-user isolation and offline resilience.
 func (s *Service) SetFavorite(
 	ctx context.Context,
 	userID string,
@@ -2041,43 +1833,63 @@ func (s *Service) SetFavorite(
 	virtualItemID string,
 	fav bool,
 ) (map[string]any, error) {
+	if dev != nil && dev.IsBlocked {
+		return nil, device.ErrDeviceBlocked
+	}
+
+	us := s.UserState()
 	chosen, err := s.resolvePrimaryAuthorizedMapping(ctx, userID, virtualItemID)
 	if err != nil {
-		return nil, err
-	}
-	au := chosen.Authorized
-	if err := s.ensureDeviceAllowed(ctx, dev, &au); err != nil {
+		// Allow removing an existing local favorite even if its upstream was later disabled/removed.
+		if !fav && us != nil {
+			if hasState, hErr := us.HasUserState(ctx, userID, virtualItemID); hErr == nil && hasState {
+				res, setErr := us.SetFavorite(ctx, userID, virtualItemID, false)
+				if setErr != nil {
+					return nil, setErr
+				}
+				if s.cacheStore != nil {
+					s.cacheStore.InvalidateUser(userID)
+				}
+				return res, nil
+			}
+		}
 		return nil, err
 	}
 
-	var res map[string]any
-	if au.Account.AuthMode != "authorized_shared" {
+	au := chosen.Authorized
+	if us != nil && us.UpstreamStateSyncEnabled() && au.Account.AuthMode != "authorized_shared" {
+		if err := s.ensureDeviceAllowed(ctx, dev, &au); err != nil {
+			return nil, err
+		}
 		if err := s.callWithAuthRetry(ctx, dev, &au, ipInfo, func(cc upstream.CallContext) error {
-			var callErr error
-			res, callErr = s.upClient.SetFavorite(ctx, cc, chosen.UpstreamItemID, fav)
+			_, callErr := s.upClient.SetFavorite(ctx, cc, chosen.UpstreamItemID, fav)
 			return callErr
 		}); err != nil {
 			return nil, err
 		}
 	}
 
-	if err := s.store.SetFavorite(ctx, userID, virtualItemID, fav); err != nil {
-		return nil, err
+	var res map[string]any
+	if us != nil {
+		res, err = us.SetFavorite(ctx, userID, virtualItemID, fav)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		if err := s.store.SetFavorite(ctx, userID, virtualItemID, fav); err != nil {
+			return nil, err
+		}
+		res = map[string]any{"IsFavorite": fav}
 	}
 	if s.cacheStore != nil {
 		s.cacheStore.InvalidateUser(userID)
 	}
-
-	if res == nil {
-		res = map[string]any{}
-	}
-	res["IsFavorite"] = fav
-	s.overlayUserDataMap(ctx, userID, virtualItemID, au.Account.AuthMode, res)
 	return res, nil
 }
 
-// SetPlayed updates played status for virtualItemID in Relay's local playback history and syncs
-// to the authorized upstream (skipping upstream mutation for authorized_shared accounts).
+// SetPlayed updates played status for virtualItemID strictly in Relay's local SQLite store
+// for userID. Unless user_state.upstream_state_sync is explicitly enabled, no upstream Emby
+// account is ever mutated, ensuring strict per-user isolation and offline resilience.
 func (s *Service) SetPlayed(
 	ctx context.Context,
 	userID string,
@@ -2086,39 +1898,57 @@ func (s *Service) SetPlayed(
 	virtualItemID string,
 	played bool,
 ) (map[string]any, error) {
+	if dev != nil && dev.IsBlocked {
+		return nil, device.ErrDeviceBlocked
+	}
+
+	us := s.UserState()
 	chosen, err := s.resolvePrimaryAuthorizedMapping(ctx, userID, virtualItemID)
 	if err != nil {
-		return nil, err
-	}
-	au := chosen.Authorized
-	if err := s.ensureDeviceAllowed(ctx, dev, &au); err != nil {
+		// Allow clearing an existing local played record even if its upstream was later disabled/removed.
+		if !played && us != nil {
+			if hasState, hErr := us.HasUserState(ctx, userID, virtualItemID); hErr == nil && hasState {
+				res, setErr := us.SetPlayed(ctx, userID, virtualItemID, false)
+				if setErr != nil {
+					return nil, setErr
+				}
+				if s.cacheStore != nil {
+					s.cacheStore.InvalidateUser(userID)
+				}
+				return res, nil
+			}
+		}
 		return nil, err
 	}
 
-	var res map[string]any
-	if au.Account.AuthMode != "authorized_shared" {
+	au := chosen.Authorized
+	if us != nil && us.UpstreamStateSyncEnabled() && au.Account.AuthMode != "authorized_shared" {
+		if err := s.ensureDeviceAllowed(ctx, dev, &au); err != nil {
+			return nil, err
+		}
 		if err := s.callWithAuthRetry(ctx, dev, &au, ipInfo, func(cc upstream.CallContext) error {
-			var callErr error
-			res, callErr = s.upClient.SetPlayed(ctx, cc, chosen.UpstreamItemID, played)
+			_, callErr := s.upClient.SetPlayed(ctx, cc, chosen.UpstreamItemID, played)
 			return callErr
 		}); err != nil {
 			return nil, err
 		}
 	}
 
-	if err := s.store.UpsertPlaybackHistory(ctx, userID, virtualItemID, 0, played, played); err != nil {
-		return nil, err
+	var res map[string]any
+	if us != nil {
+		res, err = us.SetPlayed(ctx, userID, virtualItemID, played)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		if err := s.store.UpsertPlaybackHistory(ctx, userID, virtualItemID, 0, played, played); err != nil {
+			return nil, err
+		}
+		res = map[string]any{"Played": played, "PlaybackPositionTicks": int64(0)}
 	}
 	if s.cacheStore != nil {
 		s.cacheStore.InvalidateUser(userID)
 	}
-
-	if res == nil {
-		res = map[string]any{}
-	}
-	res["Played"] = played
-	res["PlaybackPositionTicks"] = int64(0)
-	s.overlayUserDataMap(ctx, userID, virtualItemID, au.Account.AuthMode, res)
 	return res, nil
 }
 
@@ -2201,38 +2031,11 @@ func (s *Service) ResolveItemImageCandidates(
 		return nil, ErrNoAuthorizedUpstream
 	}
 
-	if vl, vlErr := s.store.GetVirtualLibrary(ctx, virtualItemID); vlErr == nil && vl != nil {
-		if !vl.Enabled || vl.Hidden || !userAllowedForVirtualLibrary(*vl, userID) {
-			return nil, metadata.ErrItemUnauthorized
-		}
-		targets, err := s.resolveAuthorizedTargetsForVirtualLibrary(ctx, userID, *vl, auths)
-		if err != nil {
-			return nil, err
-		}
-		if len(targets) == 0 {
-			return nil, metadata.ErrItemNotFound
-		}
-		rep, err := s.store.FindRepresentativeMappingForVirtualLibrary(ctx, targetsToPairs(targets))
-		if err != nil || rep == nil {
-			return nil, metadata.ErrItemNotFound
-		}
-		for _, t := range targets {
-			if t.AU.Upstream.ID == rep.UpstreamID {
-				cc, buildErr := s.BuildCallContext(ctx, dev, t.AU, ipInfo)
-				if buildErr != nil {
-					return nil, buildErr
-				}
-				return []ItemCallCandidate{{CallContext: cc, UpstreamItemID: rep.UpstreamItemID}}, nil
-			}
-		}
-		return nil, metadata.ErrItemNotFound
-	}
-
 	mappings, err := s.resolveAuthorizedItemMappings(ctx, userID, virtualItemID, auths)
 	if err != nil {
 		return nil, err
 	}
-	ordered := sortMappingsByHealthAndPriority(mappings)
+	ordered := prioritizePrimaryCatalog(mappings)
 	cands := make([]ItemCallCandidate, 0, len(ordered))
 	var firstErr error
 	for _, mp := range ordered {
@@ -3103,93 +2906,79 @@ func parseEmbyTimestamp(raw string) time.Time {
 	return time.Time{}
 }
 
-func (s *Service) overlayQueryResultUserData(ctx context.Context, userID, authMode string, qr map[string]any) {
+func (s *Service) overlayQueryResultUserData(ctx context.Context, userID, _ string, qr map[string]any) {
 	if qr == nil {
 		return
 	}
-	items, ok := qr["Items"].([]any)
-	if !ok {
+	if us := s.UserState(); us != nil {
+		_ = us.OverlayQueryResult(ctx, userID, qr)
 		return
 	}
-	for _, elem := range items {
-		if itemMap, ok := elem.(map[string]any); ok {
-			s.overlayItemUserData(ctx, userID, authMode, itemMap)
-		}
-	}
+	userstate.StripUpstreamQueryResult(qr)
 }
 
-func (s *Service) overlayItemUserData(ctx context.Context, userID, authMode string, item map[string]any) {
-	if item == nil || s.store == nil || userID == "" {
+func (s *Service) overlayItemMapsUserData(ctx context.Context, userID string, items []map[string]any) {
+	if len(items) == 0 {
 		return
 	}
-	vid := stringVal(item["Id"])
-	if vid == "" {
+	if us := s.UserState(); us != nil {
+		_ = us.OverlayItemMaps(ctx, userID, items)
 		return
 	}
-
-	isFav, favErr := s.store.IsFavorite(ctx, userID, vid)
-	hist, histErr := s.store.GetPlaybackHistory(ctx, userID, vid)
-	hasHist := histErr == nil && hist != nil
-
-	if authMode != "authorized_shared" && (favErr != nil || !isFav) && !hasHist {
-		return
-	}
-
-	ud, ok := item["UserData"].(map[string]any)
-	if !ok || ud == nil {
-		ud = map[string]any{}
-		item["UserData"] = ud
-	}
-	s.applyLocalUserData(ud, authMode, favErr == nil, isFav, hist, hasHist)
+	userstate.StripUpstreamUserDataMaps(items)
 }
 
-func (s *Service) overlayUserDataMap(ctx context.Context, userID, virtualItemID, authMode string, ud map[string]any) {
-	if ud == nil || s.store == nil || userID == "" || virtualItemID == "" {
+func (s *Service) overlayItemUserData(ctx context.Context, userID, _ string, item map[string]any) {
+	if item == nil {
 		return
 	}
-	isFav, favErr := s.store.IsFavorite(ctx, userID, virtualItemID)
-	hist, histErr := s.store.GetPlaybackHistory(ctx, userID, virtualItemID)
-	hasHist := histErr == nil && hist != nil
-	s.applyLocalUserData(ud, authMode, favErr == nil, isFav, hist, hasHist)
+	if us := s.UserState(); us != nil {
+		_ = us.OverlayItem(ctx, userID, item)
+		return
+	}
+	userstate.StripUpstreamUserData(item)
 }
 
-func (s *Service) applyLocalUserData(
-	ud map[string]any,
-	authMode string,
-	favOK, isFav bool,
-	hist *storage.PlaybackHistory,
-	hasHist bool,
-) {
-	if authMode == "authorized_shared" {
-		if favOK {
-			ud["IsFavorite"] = isFav
-		}
-		if hasHist {
-			ud["PlaybackPositionTicks"] = hist.PositionTicks
-			ud["Played"] = hist.Played
-			ud["PlayCount"] = hist.PlayCount
-			if !hist.LastPlayedAt.IsZero() {
-				ud["LastPlayedDate"] = hist.LastPlayedAt.UTC().Format(time.RFC3339Nano)
+func (s *Service) overlayUserDataMap(ctx context.Context, userID, virtualItemID, _ string, ud map[string]any) {
+	if ud == nil || userID == "" || virtualItemID == "" {
+		return
+	}
+	for k := range ud {
+		delete(ud, k)
+	}
+	if us := s.UserState(); us != nil {
+		if fresh, err := us.BuildUserDataResponse(ctx, userID, virtualItemID); err == nil {
+			for k, v := range fresh {
+				ud[k] = v
 			}
-		} else {
-			ud["PlaybackPositionTicks"] = int64(0)
-			ud["Played"] = false
-			ud["PlayCount"] = 0
-			delete(ud, "LastPlayedDate")
+			return
 		}
-		return
 	}
+	fresh := userstate.BuildUserDataMap(virtualItemID, nil, 0, "", nil)
+	for k, v := range fresh {
+		ud[k] = v
+	}
+}
 
-	if favOK && isFav {
-		ud["IsFavorite"] = true
+func isUpstreamOfflineError(err error) bool {
+	if err == nil {
+		return false
 	}
-	if hasHist {
-		ud["PlaybackPositionTicks"] = hist.PositionTicks
-		ud["Played"] = hist.Played
-		ud["PlayCount"] = hist.PlayCount
-		if !hist.LastPlayedAt.IsZero() {
-			ud["LastPlayedDate"] = hist.LastPlayedAt.UTC().Format(time.RFC3339Nano)
-		}
+	if errors.Is(err, device.ErrDeviceBlocked) ||
+		errors.Is(err, device.ErrDeviceUnauthorized) ||
+		errors.Is(err, metadata.ErrItemUnauthorized) ||
+		errors.Is(err, metadata.ErrItemNotFound) {
+		return false
+	}
+	if errors.Is(err, ErrPrimaryCatalogOffline) {
+		return true
+	}
+	cat := upstream.CategoryOf(err)
+	switch cat {
+	case upstream.CategoryNetwork, upstream.CategoryUpstreamServer:
+		return true
+	default:
+		return false
 	}
 }
 
@@ -3268,12 +3057,149 @@ func extractRequestedMediaSourceID(query url.Values, reqBody []byte) string {
 	return ""
 }
 
+// maybeInjectClientDirectURL advertises a tokenized origin DirectStreamUrl for header-auth
+// players. CDN URLs are not advertised: SenPlayer then never returns to Relay, so a client-side
+// CDN 403/404 has no Proxy Pass fallback. CDN playback stays on the Relay URL and 302s at
+// /Videos/stream. Failures are silent: PlaybackInfo keeps the Relay-relative URL.
+func (s *Service) maybeInjectClientDirectURL(
+	ctx context.Context,
+	sess *storage.PlaybackSession,
+	dev *storage.Device,
+	ipInfo clientip.Info,
+	chosen storage.AuthorizedUpstream,
+	ms map[string]any,
+	rec *storage.MediaSourceRecord,
+	extraHeaders http.Header,
+) {
+	if s == nil || sess == nil || ms == nil || rec == nil {
+		return
+	}
+	tm := s.transportManager()
+	if tm == nil {
+		return
+	}
+	if chosen.Upstream.DirectCDNDetected {
+		return
+	}
+	clientName := ""
+	if dev != nil {
+		clientName = strings.TrimSpace(dev.ClientName)
+		if sess.ClientName == "" {
+			sess.ClientName = clientName
+		}
+	}
+	if mode, disabled := tm.EffectivePolicy(chosen.Upstream, clientName); disabled != "" || mode == transport.PolicyProxy {
+		return
+	}
+
+	cc, err := s.BuildCallContext(ctx, dev, chosen, ipInfo)
+	if err != nil {
+		return
+	}
+	cc.ExtraStreamHeaders = extraHeaders
+
+	resolveCtx, cancel := context.WithTimeout(ctx, clientDirectResolveTimeout)
+	defer cancel()
+
+	headers := http.Header{"Range": {"bytes=0-65535"}}
+	if dev != nil {
+		if cn := strings.TrimSpace(dev.ClientName); cn != "" {
+			headers.Set("User-Agent", cn)
+		}
+	}
+
+	boundURL := ""
+	if s.sessMgr != nil {
+		boundURL = s.sessMgr.UpstreamStreamURL(sess.ID)
+	}
+	container := sanitizeContainer(rec.Container)
+	dec, decErr := tm.ResolveStream(resolveCtx, transport.ResolveStreamRequest{
+		Session:        sess,
+		CallContext:    cc,
+		Method:         http.MethodGet,
+		Container:      container,
+		ClientName:     clientName,
+		ClientHeaders:  headers,
+		BoundStreamURL: boundURL,
+	})
+	if dec != nil && dec.OpenResponse != nil {
+		_, _ = io.Copy(io.Discard, io.LimitReader(dec.OpenResponse.Body, 512))
+		_ = dec.OpenResponse.Body.Close()
+	}
+	if decErr != nil || dec == nil {
+		return
+	}
+	if dec.Mode != transport.ModeDirect {
+		return
+	}
+	target := strings.TrimSpace(dec.RedirectURL)
+	parsed, parseErr := url.Parse(target)
+	if parseErr != nil || parsed == nil || parsed.Host == "" {
+		return
+	}
+	scheme := strings.ToLower(parsed.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return
+	}
+	if parsed.User != nil {
+		return
+	}
+
+	ms["DirectStreamUrl"] = target
+	ms["Path"] = target
+	ms["Protocol"] = "Http"
+	ms["IsRemote"] = true
+	ms["SupportsDirectPlay"] = true
+	ms["SupportsDirectStream"] = true
+	sess.PlayMethod = "DirectPlay"
+	sess.TransportMode = dec.Mode
+	sess.TransportReason = dec.Reason
+
+	if s.sessMgr != nil {
+		ttl := transport.InferRedirectBindingTTL(parsed, clientDirectBindingTTL)
+		if ttl > 0 {
+			s.sessMgr.SetRedirectBinding(sess.ID, session.RedirectBinding{
+				URL:        target,
+				StatusCode: dec.RedirectStatusCode,
+				Mode:       dec.Mode,
+				Reason:     dec.Reason,
+				RequestKey: "playbackinfo-query",
+				ExpiresAt:  time.Now().UTC().Add(ttl),
+			})
+		}
+		_ = s.sessMgr.RecordTransportDecision(resolveCtx, sess.ID, dec.Mode, dec.Reason, "", "")
+	}
+	tm.RecordUpstreamSuccess(resolveCtx, chosen.Upstream.ID, dec.Mode, "")
+	if s.logger != nil {
+		s.logger.Info("playbackinfo advertised client-direct url",
+			"session_id", sess.ID,
+			"upstream_id", chosen.Upstream.ID,
+			"transport_mode", dec.Mode,
+			"redacted_target", dec.RedactedURL,
+		)
+	}
+}
+
 func bindableUpstreamDirectURL(raw string) string {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" || upstream.DirectURLUsesCDNPlayPath(trimmed) {
 		return ""
 	}
 	return trimmed
+}
+
+func findLiveItemSession(sessions []storage.PlaybackSession, userID, deviceID, itemID string) *storage.PlaybackSession {
+	if userID == "" || deviceID == "" || itemID == "" {
+		return nil
+	}
+	for i := range sessions {
+		ps := sessions[i]
+		if ps.UserID == userID && ps.DeviceID == deviceID && ps.VirtualItemID == itemID {
+			copied := ps
+			return &copied
+		}
+	}
+	return nil
 }
 
 func sanitizeContainer(raw string) string {

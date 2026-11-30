@@ -20,16 +20,62 @@ type User struct {
 }
 
 type UserToken struct {
-	ID         string     `json:"id"`
-	UserID     string     `json:"user_id"`
-	DeviceID   *string    `json:"device_id,omitempty"`
-	TokenHash  string     `json:"-"`
-	TokenType  string     `json:"token_type"`
-	Label      string     `json:"label"`
-	LastUsedAt *time.Time `json:"last_used_at,omitempty"`
-	ExpiresAt  *time.Time `json:"expires_at,omitempty"`
-	RevokedAt  *time.Time `json:"revoked_at,omitempty"`
-	CreatedAt  time.Time  `json:"created_at"`
+	ID             string     `json:"id"`
+	UserID         string     `json:"user_id"`
+	DeviceID       *string    `json:"device_id,omitempty"`
+	TokenHash      string     `json:"-"`
+	TokenType      string     `json:"token_type"`
+	Label          string     `json:"label"`
+	OIDCSessionKey string     `json:"-"`
+	LastUsedAt     *time.Time `json:"last_used_at,omitempty"`
+	ExpiresAt      *time.Time `json:"expires_at,omitempty"`
+	RevokedAt      *time.Time `json:"revoked_at,omitempty"`
+	CreatedAt      time.Time  `json:"created_at"`
+}
+
+type UserOIDCIdentity struct {
+	ID                string     `json:"id"`
+	UserID            string     `json:"user_id"`
+	Issuer            string     `json:"issuer"`
+	Subject           string     `json:"subject"`
+	IssuerSubjectHash string     `json:"-"`
+	DisplayName       string     `json:"display_name,omitempty"`
+	PreferredUsername string     `json:"preferred_username,omitempty"`
+	DisplayEmail      string     `json:"display_email,omitempty"`
+	LastUsedAt        *time.Time `json:"last_used_at,omitempty"`
+	CreatedAt         time.Time  `json:"created_at"`
+	UpdatedAt         time.Time  `json:"updated_at"`
+}
+
+type OIDCAuthTransaction struct {
+	StateHash          string
+	Purpose            string // login | bind_init | bind
+	BrowserBindingHash string
+	ClientChallenge    string
+	NonceHash          string
+	PKCEVerifierEnc    string
+	UserID             string
+	RedirectURI        string
+	ReturnTo           string
+	ExpiresAt          time.Time
+	CreatedAt          time.Time
+}
+
+type OIDCExchangeCode struct {
+	CodeHash           string
+	Purpose            string // login | bind
+	BrowserBindingHash string
+	ClientChallenge    string
+	UserID             string
+	Issuer             string
+	Subject            string
+	DisplayName        string
+	PreferredUsername  string
+	DisplayEmail       string
+	OIDCSessionKey     string
+	ReturnTo           string
+	ExpiresAt          time.Time
+	CreatedAt          time.Time
 }
 
 type Device struct {
@@ -51,13 +97,24 @@ type Device struct {
 	UpdatedAt        time.Time `json:"updated_at"`
 }
 
+// UpstreamRole describes an upstream server's participation in Single Catalog · Multi-Source Playback.
+type UpstreamRole struct {
+	PrimaryCatalog  bool `json:"primary_catalog"`
+	SearchEnabled   bool `json:"search_enabled"`
+	PlaybackEnabled bool `json:"playback_enabled"`
+}
+
 type Upstream struct {
-	ID                    string     `json:"id"`
-	Name                  string     `json:"name"`
-	BaseURL               string     `json:"base_url"`
-	Enabled               bool       `json:"enabled"`
-	Priority              int        `json:"priority"`
-	ClientIPMode          string     `json:"client_ip_mode"`
+	ID                       string     `json:"id"`
+	Name                     string     `json:"name"`
+	BaseURL                  string     `json:"base_url"`
+	Enabled                  bool       `json:"enabled"`
+	Priority                 int        `json:"priority"`
+	PrimaryCatalog           bool       `json:"primary_catalog"`
+	SearchEnabled            bool       `json:"search_enabled"`
+	PlaybackEnabled          bool       `json:"playback_enabled"`
+	RolesExplicit            bool       `json:"-"` // internal flag so zero-value struct defaults search/playback=true unless explicitly set
+	ClientIPMode             string     `json:"client_ip_mode"`
 	ForwardRealIP         bool       `json:"forward_real_ip"`
 	IPForwardStatus       string     `json:"ip_forward_status"`
 	IPForwardVerifiedAt   *time.Time `json:"ip_forward_verified_at,omitempty"`
@@ -79,6 +136,7 @@ type Upstream struct {
 	AllowFullSync            bool       `json:"allow_full_sync"`
 	TransportMode            string     `json:"transport_mode"` // inherit | auto | redirect | proxy
 	AllowDirectRedirect      bool       `json:"allow_direct_redirect"`
+	AllowTokenRedirect       bool       `json:"allow_token_redirect"`
 	DirectRedirectStatus     string     `json:"direct_redirect_status"` // supported | unsupported | conditional | unknown | failed
 	DirectCDNDetected        bool       `json:"direct_cdn_detected"`
 	DirectIPBound            bool       `json:"direct_ip_bound"`
@@ -94,6 +152,14 @@ type Upstream struct {
 	ServerVersion            string     `json:"server_version"`
 	CreatedAt                time.Time  `json:"created_at"`
 	UpdatedAt                time.Time  `json:"updated_at"`
+}
+
+func (u Upstream) Role() UpstreamRole {
+	return UpstreamRole{
+		PrimaryCatalog:  u.PrimaryCatalog,
+		SearchEnabled:   u.SearchEnabled,
+		PlaybackEnabled: u.PlaybackEnabled,
+	}
 }
 
 type UpstreamTransportCheck struct {
@@ -164,19 +230,23 @@ type UpstreamCredential struct {
 }
 
 type UpstreamHealth struct {
-	ID                  string     `json:"id"`
-	UpstreamID          string     `json:"upstream_id"`
-	Status              string     `json:"status"`
-	LatencyMS           int        `json:"latency_ms"`
-	LastCheckAt         *time.Time `json:"last_check_at,omitempty"`
-	LastSuccessAt       *time.Time `json:"last_success_at,omitempty"`
-	LastErrorCode       string     `json:"last_error_code"`
-	LastErrorMessage    string     `json:"last_error_message"`
-	ConsecutiveFailures int        `json:"consecutive_failures"`
-	MovieCount          int        `json:"movie_count"`
-	SeriesCount         int        `json:"series_count"`
-	RangeSupported      bool       `json:"range_supported"`
-	UpdatedAt           time.Time  `json:"updated_at"`
+	ID                   string     `json:"id"`
+	UpstreamID           string     `json:"upstream_id"`
+	Status               string     `json:"status"`
+	LatencyMS            int        `json:"latency_ms"`
+	APILatencyMS         int        `json:"api_latency_ms"`
+	MediaTTFBMS          int        `json:"media_ttfb_ms"`
+	PlaybackSuccessCount int        `json:"playback_success_count"`
+	PlaybackFailureCount int        `json:"playback_failure_count"`
+	LastCheckAt          *time.Time `json:"last_check_at,omitempty"`
+	LastSuccessAt        *time.Time `json:"last_success_at,omitempty"`
+	LastErrorCode        string     `json:"last_error_code"`
+	LastErrorMessage     string     `json:"last_error_message"`
+	ConsecutiveFailures  int        `json:"consecutive_failures"`
+	MovieCount           int        `json:"movie_count"`
+	SeriesCount          int        `json:"series_count"`
+	RangeSupported       bool       `json:"range_supported"`
+	UpdatedAt            time.Time  `json:"updated_at"`
 }
 
 type UserPermission struct {
@@ -378,7 +448,9 @@ type MediaSourceRecord struct {
 	VideoCodec            string    `json:"video_codec"`
 	HDRFormat             string    `json:"hdr_format"`
 	AudioCodec            string    `json:"audio_codec"`
+	AudioTracks           int       `json:"audio_tracks"`
 	SubtitleCount         int       `json:"subtitle_count"`
+	SupportsDirectPlay    bool      `json:"supports_direct_play"`
 	EditionTag            string    `json:"edition_tag"`
 	RawSourceJSON         string    `json:"raw_source_json"`
 	UpdatedAt             time.Time `json:"updated_at"`
@@ -422,14 +494,22 @@ type PlaybackSession struct {
 }
 
 type PlaybackHistory struct {
-	ID            string    `json:"id"`
-	UserID        string    `json:"user_id"`
-	VirtualItemID string    `json:"virtual_item_id"`
-	PositionTicks int64     `json:"position_ticks"`
-	Played        bool      `json:"played"`
-	PlayCount     int       `json:"play_count"`
-	LastPlayedAt  time.Time `json:"last_played_at"`
-	UpdatedAt     time.Time `json:"updated_at"`
+	ID                   string     `json:"id"`
+	UserID               string     `json:"user_id"`
+	VirtualItemID        string     `json:"virtual_item_id"`
+	PositionTicks        int64      `json:"position_ticks"`
+	RuntimeTicks         int64      `json:"runtime_ticks"`
+	Played               bool       `json:"played"`
+	PlayCount            int        `json:"play_count"`
+	LastPlayedAt         time.Time  `json:"last_played_at"`
+	LastUpstreamID       string     `json:"last_upstream_id,omitempty"`
+	LastMediaSourceID    string     `json:"last_media_source_id,omitempty"`
+	LastSessionID        string     `json:"last_session_id,omitempty"`
+	LastDeviceID         string     `json:"last_device_id,omitempty"`
+	LastEditionTag       string     `json:"last_edition_tag,omitempty"`
+	LastEventAt          *time.Time `json:"last_event_at,omitempty"`
+	PlayCountedSessionID string     `json:"-"`
+	UpdatedAt            time.Time  `json:"updated_at"`
 }
 
 type TrafficRecord struct {

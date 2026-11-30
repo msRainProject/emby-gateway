@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -46,6 +47,7 @@ type Cache struct {
 	mu      sync.RWMutex
 	entries map[string]*list.Element
 	order   *list.List // front = newest, back = oldest
+	gen     atomic.Uint64
 }
 
 // New constructs a bounded TTL cache. Non-positive defaultTTL or maxEntries
@@ -168,10 +170,33 @@ func (c *Cache) evictExpiredLocked(now time.Time) {
 	}
 }
 
+// Generation returns the monotonically increasing invalidation epoch of the cache.
+// Background loaders can snapshot this value before starting and call SetIfGeneration
+// so stale results are never written after a permission/account/library invalidation.
+func (c *Cache) Generation() uint64 {
+	return c.gen.Load()
+}
+
+// SetIfGeneration stores val only if no invalidation occurred since expectedGen.
+func (c *Cache) SetIfGeneration(key string, val any, ttl time.Duration, expectedGen uint64) bool {
+	c.flightMu.Lock()
+	defer c.flightMu.Unlock()
+	if c.gen.Load() != expectedGen {
+		return false
+	}
+	if f, ok := c.flights[key]; ok {
+		f.invalidated = true
+		delete(c.flights, key)
+	}
+	c.setEntry(key, val, ttl)
+	return true
+}
+
 // Delete removes a key from the cache and invalidates any in-flight loader for
 // that key so stale data cannot be written back.
 func (c *Cache) Delete(key string) {
 	c.flightMu.Lock()
+	c.gen.Add(1)
 	if f, ok := c.flights[key]; ok {
 		f.invalidated = true
 		delete(c.flights, key)
@@ -199,6 +224,7 @@ func (c *Cache) InvalidateAll() {
 // invalidates matching in-flight loaders.
 func (c *Cache) InvalidatePrefix(prefix string) {
 	c.flightMu.Lock()
+	c.gen.Add(1)
 	for k, f := range c.flights {
 		if strings.HasPrefix(k, prefix) {
 			f.invalidated = true

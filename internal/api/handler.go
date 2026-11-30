@@ -23,14 +23,18 @@ import (
 	"relay/internal/clientip"
 	"relay/internal/config"
 	"relay/internal/device"
+	"relay/internal/federation"
 	"relay/internal/library"
 	"relay/internal/metadata"
 	"relay/internal/metrics"
+	"relay/internal/oidc"
 	"relay/internal/quota"
+	"relay/internal/search"
 	"relay/internal/session"
 	"relay/internal/storage"
 	"relay/internal/transport"
 	"relay/internal/upstream"
+	"relay/internal/userstate"
 )
 
 const (
@@ -44,13 +48,33 @@ const (
 	settingKeyMaskLogIPs               = "mask_log_ips"
 	settingKeyTransportDefaultMode     = "transport_default_mode"
 	settingKeyTransportDisabledClients = "transport_disabled_clients"
+	settingKeySearchMaxConcurrency     = "search_max_concurrency"
+	settingKeySearchUpstreamTimeoutMS  = "search_upstream_timeout_ms"
+	settingKeySearchGracePeriodMS      = "search_grace_period_ms"
+	settingKeySearchTotalTimeoutMS     = "search_total_timeout_ms"
+	settingKeySearchCacheTTLSeconds    = "search_cache_ttl_seconds"
+	settingKeySearchMaxResultsPerUp    = "search_max_results_per_upstream"
+	settingKeySearchBgCompletion       = "search_background_completion"
+	settingKeySearchDeduplication      = "search_deduplication"
+	settingKeySearchFullLibraryScan    = "search_full_library_scan"
+	settingKeySchedulerDefaultMode     = "scheduler_default_mode"
+	settingKeyOIDCEnabled              = "oidc_enabled"
+	settingKeyOIDCProviderName         = "oidc_provider_name"
+	settingKeyOIDCIssuer               = "oidc_issuer"
+	settingKeyOIDCClientID             = "oidc_client_id"
+	settingKeyOIDCClientSecretEnc      = "oidc_client_secret_enc"
+	settingKeyOIDCTokenAuthMethod      = "oidc_token_auth_method"
+	settingKeyOIDCScopes               = "oidc_scopes"
+	settingKeyOIDCRedirectURI          = "oidc_redirect_uri"
 )
 
 // Deps holds all runtime dependencies required by the management and portal HTTP API.
 type Deps struct {
 	Config         *config.Config
 	Store          *storage.Store
+	Cipher         *account.Cipher
 	Auth           *auth.Service
+	OIDC           *oidc.Service
 	Accounts       *account.Service
 	Devices        *device.Manager
 	Quota          *quota.Manager
@@ -60,6 +84,8 @@ type Deps struct {
 	Metrics        *metrics.Collector
 	Library        *library.Service
 	Transport      *transport.Manager
+	UserState      *userstate.Service
+	Federation     *federation.Service
 	Cache          *cache.Cache
 	StartedAt      time.Time
 	Logger         *slog.Logger
@@ -67,12 +93,32 @@ type Deps struct {
 
 // SystemSettings represents live runtime gateway settings persisted in system_settings.
 type SystemSettings struct {
-	PublicURL                string   `json:"public_url"`
-	ServerName               string   `json:"server_name"`
-	TrustedProxies           []string `json:"trusted_proxies"`
-	MaskLogIPs               bool     `json:"mask_log_ips"`
-	TransportDefaultMode     string   `json:"transport_default_mode"`
-	TransportDisabledClients []string `json:"transport_disabled_clients"`
+	PublicURL                   string   `json:"public_url"`
+	ServerName                  string   `json:"server_name"`
+	TrustedProxies              []string `json:"trusted_proxies"`
+	MaskLogIPs                  bool     `json:"mask_log_ips"`
+	TransportDefaultMode        string   `json:"transport_default_mode"`
+	TransportDisabledClients    []string `json:"transport_disabled_clients"`
+	SearchMaxConcurrency        int      `json:"search_max_concurrency"`
+	SearchUpstreamTimeoutMS     int      `json:"search_upstream_timeout_ms"`
+	SearchGracePeriodMS         int      `json:"search_grace_period_ms"`
+	SearchTotalTimeoutMS        int      `json:"search_total_timeout_ms"`
+	SearchCacheTTLSeconds       int      `json:"search_cache_ttl_seconds"`
+	SearchMaxResultsPerUpstream int      `json:"search_max_results_per_upstream"`
+	SearchBackgroundCompletion  bool     `json:"search_background_completion"`
+	SearchDeduplication         bool     `json:"search_deduplication"`
+	SearchFullLibraryScan       bool     `json:"search_full_library_scan"`
+	SchedulerDefaultMode        string   `json:"scheduler_default_mode"`
+	OIDCEnabled                 bool     `json:"oidc_enabled"`
+	OIDCProviderName            string   `json:"oidc_provider_name"`
+	OIDCIssuer                  string   `json:"oidc_issuer"`
+	OIDCClientID                string   `json:"oidc_client_id"`
+	OIDCHasClientSecret         bool     `json:"oidc_has_client_secret"`
+	OIDCTokenAuthMethod         string   `json:"oidc_token_auth_method"`
+	OIDCScopes                  string   `json:"oidc_scopes"`
+	OIDCRedirectURI             string   `json:"oidc_redirect_uri"`
+	OIDCEffectiveRedirectURI    string   `json:"oidc_effective_redirect_uri,omitempty"`
+	OIDCBackchannelLogoutURI    string   `json:"oidc_backchannel_logout_uri,omitempty"`
 }
 
 type sseTicketEntry struct {
@@ -84,9 +130,10 @@ type sseTicketEntry struct {
 type Handler struct {
 	deps Deps
 
-	settingsWriteMu sync.Mutex
-	settingsMu      sync.RWMutex
-	settings        SystemSettings
+	settingsWriteMu  sync.Mutex
+	settingsMu       sync.RWMutex
+	settings         SystemSettings
+	oidcClientSecret string // decrypted runtime secret; never serialized to JSON
 
 	sseTicketsMu sync.Mutex
 	sseTickets   map[string]sseTicketEntry
@@ -120,6 +167,9 @@ func NewHandler(deps Deps) *Handler {
 	if deps.Library == nil && deps.Store != nil {
 		deps.Library = library.NewService(deps.Store, deps.Accounts, deps.UpstreamClient, metadata.NewMapper(deps.Store), deps.Cache, "", deps.Logger)
 	}
+	if deps.UserState == nil && deps.Store != nil {
+		deps.UserState = userstate.NewService(deps.Store, userstate.ConfigFromApp(deps.Config.UserState), deps.Logger)
+	}
 
 	trusted := make([]string, len(deps.Config.Security.TrustedProxies))
 	copy(trusted, deps.Config.Security.TrustedProxies)
@@ -136,20 +186,70 @@ func NewHandler(deps Deps) *Handler {
 	disabledClients := make([]string, len(deps.Config.Transport.DisabledClients))
 	copy(disabledClients, deps.Config.Transport.DisabledClients)
 
+	defaultSchedulerMode := "balanced"
+	if norm, ok := normalizeSchedulerDefaultMode(deps.Config.Scheduler.Mode); ok {
+		defaultSchedulerMode = norm
+	}
+
+	searchPol := search.PolicyFromConfig(deps.Config.Search)
+	oidcProviderName := strings.TrimSpace(deps.Config.OIDC.ProviderName)
+	if oidcProviderName == "" {
+		oidcProviderName = "Identity"
+	}
+	oidcIssuer := strings.TrimRight(strings.TrimSpace(deps.Config.OIDC.Issuer), "/")
+	if oidcIssuer == "" {
+		oidcIssuer = "https://auth.ggto.de"
+	}
+	oidcAuthMethod := strings.ToLower(strings.TrimSpace(deps.Config.OIDC.TokenAuthMethod))
+	if oidcAuthMethod == "" {
+		oidcAuthMethod = "client_secret_basic"
+	}
+	oidcScopes := strings.TrimSpace(deps.Config.OIDC.Scopes)
+	if oidcScopes == "" {
+		oidcScopes = "openid profile email"
+	}
+	initialOIDCSecret := strings.TrimSpace(deps.Config.OIDC.ClientSecret)
+
 	h := &Handler{
 		deps: deps,
 		settings: SystemSettings{
-			PublicURL:                strings.TrimRight(strings.TrimSpace(deps.Config.Server.PublicURL), "/"),
-			ServerName:               serverName,
-			TrustedProxies:           trusted,
-			MaskLogIPs:               deps.Config.Security.MaskLogIPs,
-			TransportDefaultMode:     defaultTransportMode,
-			TransportDisabledClients: disabledClients,
+			PublicURL:                   strings.TrimRight(strings.TrimSpace(deps.Config.Server.PublicURL), "/"),
+			ServerName:                  serverName,
+			TrustedProxies:              trusted,
+			MaskLogIPs:                  deps.Config.Security.MaskLogIPs,
+			TransportDefaultMode:        defaultTransportMode,
+			TransportDisabledClients:    disabledClients,
+			SearchMaxConcurrency:        searchPol.MaxConcurrency,
+			SearchUpstreamTimeoutMS:     searchPol.UpstreamTimeoutMS,
+			SearchGracePeriodMS:         searchPol.GracePeriodMS,
+			SearchTotalTimeoutMS:        searchPol.TotalTimeoutMS,
+			SearchCacheTTLSeconds:       searchPol.CacheTTLSeconds,
+			SearchMaxResultsPerUpstream: searchPol.MaxResultsPerUpstream,
+			SearchBackgroundCompletion:  searchPol.BackgroundCompletion,
+			SearchDeduplication:         searchPol.Deduplication,
+			SearchFullLibraryScan:       searchPol.FullLibraryScan,
+			SchedulerDefaultMode:        defaultSchedulerMode,
+			OIDCEnabled:                 deps.Config.OIDC.Enabled,
+			OIDCProviderName:            oidcProviderName,
+			OIDCIssuer:                  oidcIssuer,
+			OIDCClientID:                strings.TrimSpace(deps.Config.OIDC.ClientID),
+			OIDCHasClientSecret:         initialOIDCSecret != "",
+			OIDCTokenAuthMethod:         oidcAuthMethod,
+			OIDCScopes:                  oidcScopes,
+			OIDCRedirectURI:             strings.TrimSpace(deps.Config.OIDC.RedirectURI),
 		},
-		sseTickets: make(map[string]sseTicketEntry),
+		oidcClientSecret: initialOIDCSecret,
+		sseTickets:       make(map[string]sseTicketEntry),
 	}
 
 	h.loadPersistedSettings()
+	if h.deps.OIDC == nil && deps.Store != nil && deps.Cipher != nil && deps.Auth != nil {
+		h.deps.OIDC = oidc.NewService(deps.Store, deps.Cipher, deps.Auth, h.currentOIDCRuntimeConfig())
+	} else if h.deps.OIDC != nil {
+		if err := h.deps.OIDC.UpdateConfig(h.currentOIDCRuntimeConfig()); err != nil {
+			h.deps.Logger.Warn("apply initial OIDC config failed", "err", err)
+		}
+	}
 	if h.deps.Transport == nil && deps.Store != nil && deps.UpstreamClient != nil {
 		h.deps.Transport = transport.NewManager(deps.Store, deps.UpstreamClient, deps.Config.Transport, h.CurrentTransportPolicy, deps.Logger)
 	}
@@ -163,6 +263,13 @@ func (h *Handler) SetTransportManager(tm *transport.Manager) {
 	}
 }
 
+// SetFederationService injects a shared Federation Service (used for live Search Diagnostics).
+func (h *Handler) SetFederationService(fed *federation.Service) {
+	if h != nil {
+		h.deps.Federation = fed
+	}
+}
+
 // CurrentTransportPolicy returns the live global transport default mode and disabled clients list.
 func (h *Handler) CurrentTransportPolicy() transport.RuntimePolicy {
 	s := h.CurrentSettings()
@@ -170,6 +277,37 @@ func (h *Handler) CurrentTransportPolicy() transport.RuntimePolicy {
 		DefaultMode:     s.TransportDefaultMode,
 		DisabledClients: s.TransportDisabledClients,
 	}
+}
+
+// CurrentSearchPolicy returns the live runtime federated search policy.
+func (h *Handler) CurrentSearchPolicy() search.Policy {
+	s := h.CurrentSettings()
+	return search.NormalizePolicy(search.Policy{
+		Mode:                  "federated",
+		MaxConcurrency:        s.SearchMaxConcurrency,
+		UpstreamTimeoutMS:     s.SearchUpstreamTimeoutMS,
+		GracePeriodMS:         s.SearchGracePeriodMS,
+		TotalTimeoutMS:        s.SearchTotalTimeoutMS,
+		CacheTTLSeconds:       s.SearchCacheTTLSeconds,
+		MaxResultsPerUpstream: s.SearchMaxResultsPerUpstream,
+		BackgroundCompletion:  s.SearchBackgroundCompletion,
+		Deduplication:         s.SearchDeduplication,
+		FullLibraryScan:       s.SearchFullLibraryScan,
+	})
+}
+
+// CurrentFullLibraryScan reports whether automatic periodic library scanning is enabled.
+func (h *Handler) CurrentFullLibraryScan() bool {
+	return h.CurrentSettings().SearchFullLibraryScan
+}
+
+// CurrentSchedulerMode returns the live default playback scheduler policy mode.
+func (h *Handler) CurrentSchedulerMode() string {
+	mode := h.CurrentSettings().SchedulerDefaultMode
+	if norm, ok := normalizeSchedulerDefaultMode(mode); ok {
+		return norm
+	}
+	return "balanced"
 }
 
 func (h *Handler) loadPersistedSettings() {
@@ -234,6 +372,148 @@ func (h *Handler) loadPersistedSettings() {
 			h.settings.TransportDisabledClients = v
 		}
 	}
+	if raw, err := h.deps.Store.GetSetting(ctx, settingKeySearchMaxConcurrency); err == nil {
+		var v int
+		if json.Unmarshal([]byte(raw), &v) == nil && v >= 1 && v <= 32 {
+			h.settings.SearchMaxConcurrency = v
+		}
+	}
+	if raw, err := h.deps.Store.GetSetting(ctx, settingKeySearchUpstreamTimeoutMS); err == nil {
+		var v int
+		if json.Unmarshal([]byte(raw), &v) == nil && v >= 500 && v <= 30000 {
+			h.settings.SearchUpstreamTimeoutMS = v
+		}
+	}
+	if raw, err := h.deps.Store.GetSetting(ctx, settingKeySearchGracePeriodMS); err == nil {
+		var v int
+		if json.Unmarshal([]byte(raw), &v) == nil && v >= 0 && v <= 10000 {
+			h.settings.SearchGracePeriodMS = v
+		}
+	}
+	if raw, err := h.deps.Store.GetSetting(ctx, settingKeySearchTotalTimeoutMS); err == nil {
+		var v int
+		if json.Unmarshal([]byte(raw), &v) == nil && v >= 1000 && v <= 30000 {
+			h.settings.SearchTotalTimeoutMS = v
+		}
+	}
+	if raw, err := h.deps.Store.GetSetting(ctx, settingKeySearchCacheTTLSeconds); err == nil {
+		var v int
+		if json.Unmarshal([]byte(raw), &v) == nil && v >= 0 && v <= 600 {
+			h.settings.SearchCacheTTLSeconds = v
+		}
+	}
+	if raw, err := h.deps.Store.GetSetting(ctx, settingKeySearchMaxResultsPerUp); err == nil {
+		var v int
+		if json.Unmarshal([]byte(raw), &v) == nil && v >= 10 && v <= 200 {
+			h.settings.SearchMaxResultsPerUpstream = v
+		}
+	}
+	if raw, err := h.deps.Store.GetSetting(ctx, settingKeySearchBgCompletion); err == nil {
+		var v bool
+		if json.Unmarshal([]byte(raw), &v) == nil {
+			h.settings.SearchBackgroundCompletion = v
+		}
+	}
+	if raw, err := h.deps.Store.GetSetting(ctx, settingKeySearchDeduplication); err == nil {
+		var v bool
+		if json.Unmarshal([]byte(raw), &v) == nil {
+			h.settings.SearchDeduplication = v
+		}
+	}
+	if raw, err := h.deps.Store.GetSetting(ctx, settingKeySearchFullLibraryScan); err == nil {
+		var v bool
+		if json.Unmarshal([]byte(raw), &v) == nil {
+			h.settings.SearchFullLibraryScan = v
+		}
+	}
+	if raw, err := h.deps.Store.GetSetting(ctx, settingKeySchedulerDefaultMode); err == nil {
+		var v string
+		if json.Unmarshal([]byte(raw), &v) == nil {
+			if norm, ok := normalizeSchedulerDefaultMode(v); ok {
+				h.settings.SchedulerDefaultMode = norm
+			}
+		}
+	}
+	if raw, err := h.deps.Store.GetSetting(ctx, settingKeyOIDCEnabled); err == nil {
+		var v bool
+		if json.Unmarshal([]byte(raw), &v) == nil {
+			h.settings.OIDCEnabled = v
+		}
+	}
+	if raw, err := h.deps.Store.GetSetting(ctx, settingKeyOIDCProviderName); err == nil {
+		var v string
+		if json.Unmarshal([]byte(raw), &v) == nil && strings.TrimSpace(v) != "" {
+			h.settings.OIDCProviderName = strings.TrimSpace(v)
+		}
+	}
+	if raw, err := h.deps.Store.GetSetting(ctx, settingKeyOIDCIssuer); err == nil {
+		var v string
+		if json.Unmarshal([]byte(raw), &v) == nil && strings.TrimSpace(v) != "" {
+			h.settings.OIDCIssuer = strings.TrimRight(strings.TrimSpace(v), "/")
+		}
+	}
+	if raw, err := h.deps.Store.GetSetting(ctx, settingKeyOIDCClientID); err == nil {
+		var v string
+		if json.Unmarshal([]byte(raw), &v) == nil {
+			h.settings.OIDCClientID = strings.TrimSpace(v)
+		}
+	}
+	if raw, err := h.deps.Store.GetSetting(ctx, settingKeyOIDCClientSecretEnc); err == nil {
+		var enc string
+		if json.Unmarshal([]byte(raw), &enc) == nil {
+			if enc == "" {
+				h.oidcClientSecret = ""
+				h.settings.OIDCHasClientSecret = false
+			} else if h.deps.Cipher != nil {
+				if plain, decErr := h.deps.Cipher.Decrypt(enc); decErr == nil {
+					h.oidcClientSecret = strings.TrimSpace(plain)
+					h.settings.OIDCHasClientSecret = h.oidcClientSecret != ""
+				} else {
+					h.deps.Logger.Warn("failed to decrypt persisted oidc client secret", "err", decErr)
+				}
+			}
+		}
+	}
+	if raw, err := h.deps.Store.GetSetting(ctx, settingKeyOIDCTokenAuthMethod); err == nil {
+		var v string
+		if json.Unmarshal([]byte(raw), &v) == nil {
+			if norm, err := oidc.ValidateTokenAuthMethod(v); err == nil {
+				h.settings.OIDCTokenAuthMethod = norm
+			}
+		}
+	}
+	if raw, err := h.deps.Store.GetSetting(ctx, settingKeyOIDCScopes); err == nil {
+		var v string
+		if json.Unmarshal([]byte(raw), &v) == nil {
+			if norm, err := oidc.NormalizeScopes(v); err == nil {
+				h.settings.OIDCScopes = norm
+			}
+		}
+	}
+	if raw, err := h.deps.Store.GetSetting(ctx, settingKeyOIDCRedirectURI); err == nil {
+		var v string
+		if json.Unmarshal([]byte(raw), &v) == nil {
+			h.settings.OIDCRedirectURI = strings.TrimSpace(v)
+		}
+	}
+}
+
+func (h *Handler) currentOIDCRuntimeConfig() oidc.RuntimeConfig {
+	h.settingsMu.RLock()
+	defer h.settingsMu.RUnlock()
+	return oidc.RuntimeConfig{
+		Enabled:         h.settings.OIDCEnabled,
+		ProviderName:    h.settings.OIDCProviderName,
+		Issuer:          h.settings.OIDCIssuer,
+		ClientID:        h.settings.OIDCClientID,
+		ClientSecret:    h.oidcClientSecret,
+		TokenAuthMethod: h.settings.OIDCTokenAuthMethod,
+		Scopes:          h.settings.OIDCScopes,
+		RedirectURI:     h.settings.OIDCRedirectURI,
+		HTTPTimeout:     h.deps.Config.OIDC.HTTPTimeout,
+		StateTTL:        h.deps.Config.OIDC.StateTTL,
+		ExchangeTTL:     h.deps.Config.OIDC.ExchangeTTL,
+	}
 }
 
 // CurrentSettings returns a concurrency-safe copy of the active runtime gateway settings.
@@ -247,12 +527,30 @@ func (h *Handler) CurrentSettings() SystemSettings {
 	copy(disabled, h.settings.TransportDisabledClients)
 
 	return SystemSettings{
-		PublicURL:                h.settings.PublicURL,
-		ServerName:               h.settings.ServerName,
-		TrustedProxies:           proxies,
-		MaskLogIPs:               h.settings.MaskLogIPs,
-		TransportDefaultMode:     h.settings.TransportDefaultMode,
-		TransportDisabledClients: disabled,
+		PublicURL:                   h.settings.PublicURL,
+		ServerName:                  h.settings.ServerName,
+		TrustedProxies:              proxies,
+		MaskLogIPs:                  h.settings.MaskLogIPs,
+		TransportDefaultMode:        h.settings.TransportDefaultMode,
+		TransportDisabledClients:    disabled,
+		SearchMaxConcurrency:        h.settings.SearchMaxConcurrency,
+		SearchUpstreamTimeoutMS:     h.settings.SearchUpstreamTimeoutMS,
+		SearchGracePeriodMS:         h.settings.SearchGracePeriodMS,
+		SearchTotalTimeoutMS:        h.settings.SearchTotalTimeoutMS,
+		SearchCacheTTLSeconds:       h.settings.SearchCacheTTLSeconds,
+		SearchMaxResultsPerUpstream: h.settings.SearchMaxResultsPerUpstream,
+		SearchBackgroundCompletion:  h.settings.SearchBackgroundCompletion,
+		SearchDeduplication:         h.settings.SearchDeduplication,
+		SearchFullLibraryScan:       h.settings.SearchFullLibraryScan,
+		SchedulerDefaultMode:        h.settings.SchedulerDefaultMode,
+		OIDCEnabled:                 h.settings.OIDCEnabled,
+		OIDCProviderName:            h.settings.OIDCProviderName,
+		OIDCIssuer:                  h.settings.OIDCIssuer,
+		OIDCClientID:                h.settings.OIDCClientID,
+		OIDCHasClientSecret:         h.settings.OIDCHasClientSecret,
+		OIDCTokenAuthMethod:         h.settings.OIDCTokenAuthMethod,
+		OIDCScopes:                  h.settings.OIDCScopes,
+		OIDCRedirectURI:             h.settings.OIDCRedirectURI,
 	}
 }
 
@@ -266,6 +564,14 @@ func (h *Handler) RegisterRoutes(r chi.Router) {
 		r.Post("/setup/admin", h.handleSetupAdmin)
 		r.Post("/auth/login", h.handleLogin)
 
+		// Public OpenID Connect (Identity) endpoints
+		r.Get("/auth/oidc/options", h.handleOIDCOptions)
+		r.Get("/auth/oidc/login", h.handleOIDCLogin)
+		r.Get("/auth/oidc/bind/authorize", h.handleOIDCBindAuthorize)
+		r.Get("/auth/oidc/callback", h.handleOIDCCallback)
+		r.Post("/auth/oidc/exchange", h.handleOIDCExchange)
+		r.Post("/auth/oidc/backchannel-logout", h.handleOIDCBackchannelLogout)
+
 		// Authenticated endpoints (admin or regular user)
 		r.Group(func(r chi.Router) {
 			r.Use(h.requireAuth)
@@ -276,6 +582,16 @@ func (h *Handler) RegisterRoutes(r chi.Router) {
 			// Self-service Account Portal (strictly scoped to authenticated user)
 			r.Get("/account/summary", h.handleAccountSummary)
 			r.Post("/account/sessions/{id}/terminate", h.handleAccountTerminateSession)
+			r.Post("/account/password", h.handleAccountChangePassword)
+			r.Get("/account/oidc", h.handleAccountGetOIDC)
+			r.Post("/account/oidc/bind/start", h.handleAccountStartOIDCBind)
+			r.Post("/account/oidc/bind/complete", h.handleAccountCompleteOIDCBind)
+			r.Delete("/account/oidc/{id}", h.handleAccountDeleteOIDC)
+			r.Get("/account/watch-history", h.handleAccountListWatchHistory)
+			r.Put("/account/watch-history/{itemId}/played", h.handleAccountSetWatchPlayed)
+			r.Put("/account/watch-history/{itemId}/favorite", h.handleAccountSetWatchFavorite)
+			r.Delete("/account/watch-history/{itemId}", h.handleAccountDeleteWatchHistory)
+			r.Get("/account/watch-history/{itemId}/poster", h.handleAccountWatchHistoryPoster)
 		})
 
 		// Admin-only management endpoints (Bearer token only)
@@ -289,6 +605,7 @@ func (h *Handler) RegisterRoutes(r chi.Router) {
 			r.Get("/upstreams", h.handleListUpstreams)
 			r.Post("/upstreams", h.handleCreateUpstream)
 			r.Put("/upstreams/{id}", h.handleUpdateUpstream)
+			r.Put("/upstreams/{id}/roles", h.handleUpdateUpstreamRoles)
 			r.Delete("/upstreams/{id}", h.handleDeleteUpstream)
 			r.Post("/upstreams/{id}/accounts", h.handleSaveUpstreamAccount)
 			r.Post("/upstreams/{id}/test", h.handleTestUpstream)
@@ -314,8 +631,14 @@ func (h *Handler) RegisterRoutes(r chi.Router) {
 			r.Post("/users", h.handleCreateUser)
 			r.Put("/users/{id}", h.handleUpdateUser)
 			r.Post("/users/{id}/revoke-tokens", h.handleRevokeUserTokens)
+			r.Delete("/users/{id}/oidc", h.handleAdminUnbindUserOIDC)
 			r.Put("/users/{id}/permissions", h.handlePutUserPermission)
 			r.Delete("/users/{id}/permissions/{upstreamId}", h.handleDeleteUserPermission)
+			r.Get("/users/{id}/watch-history", h.handleAdminListUserWatchHistory)
+			r.Put("/users/{id}/watch-history/{itemId}/played", h.handleAdminSetUserWatchPlayed)
+			r.Put("/users/{id}/watch-history/{itemId}/favorite", h.handleAdminSetUserWatchFavorite)
+			r.Delete("/users/{id}/watch-history/{itemId}", h.handleAdminDeleteUserWatchHistory)
+			r.Get("/users/{id}/watch-history/{itemId}/poster", h.handleAdminUserWatchHistoryPoster)
 
 			r.Get("/devices", h.handleListDevices)
 			r.Put("/devices/{id}/block", h.handleBlockDevice)
@@ -327,6 +650,8 @@ func (h *Handler) RegisterRoutes(r chi.Router) {
 
 			r.Get("/settings", h.handleGetSettings)
 			r.Put("/settings", h.handleUpdateSettings)
+			r.Post("/settings/oidc/test", h.handleTestOIDCSettings)
+			r.Post("/search/diagnose", h.handleDiagnoseSearch)
 		})
 
 		// Admin-only SSE endpoint (accepts Authorization: Bearer header or single-use ?ticket=).
@@ -710,6 +1035,15 @@ func isValidAuthMode(mode string) bool {
 
 func isValidRole(role string) bool {
 	return role == "admin" || role == "user"
+}
+
+func normalizeSchedulerDefaultMode(raw string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "balanced", "quality_first", "speed_first", "primary_first":
+		return strings.ToLower(strings.TrimSpace(raw)), true
+	default:
+		return "", false
+	}
 }
 
 func (h *Handler) sessionHTTPConns(sessionID string) int64 {

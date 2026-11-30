@@ -113,6 +113,12 @@
 
   function primarySpecLine(src: AggregatedUpstreamSourceView): string {
     if (!src.probed || !src.media_sources || src.media_sources.length === 0) {
+      if (item.item_type.toLowerCase() === 'series') {
+        return i18n.t('libraries.mediaSeriesSpec');
+      }
+      if (probing) {
+        return i18n.t('libraries.mediaLoadingSpec');
+      }
       return i18n.t('libraries.mediaUnprobedSpec');
     }
     const top = src.media_sources[0];
@@ -180,21 +186,25 @@
             {/if}
           </div>
 
-          <button
-            type="button"
-            class="btn-secondary shrink-0 px-2.5 py-1 text-[11px]"
-            disabled={probing}
-            onclick={() => onProbe(item)}
-            title={i18n.t('libraries.mediaProbeBtn')}
-          >
-            {#if probing}
-              <Loader2 class="h-3 w-3 animate-spin" />
-              <span class="hidden sm:inline">{i18n.t('libraries.mediaProbingBtn')}</span>
-            {:else}
-              <RefreshCw class="h-3 w-3" />
-              <span class="hidden sm:inline">{i18n.t('libraries.mediaProbeBtn')}</span>
-            {/if}
-          </button>
+          {#if item.item_type.toLowerCase() !== 'series'}
+            <button
+              type="button"
+              class="btn-secondary shrink-0 px-2.5 py-1 text-[11px]"
+              disabled={probing}
+              onclick={() => onProbe(item)}
+              title={item.probed_count > 0 ? i18n.t('libraries.mediaRefreshBtn') : i18n.t('libraries.mediaProbeBtn')}
+            >
+              {#if probing}
+                <Loader2 class="h-3 w-3 animate-spin" />
+                <span class="hidden sm:inline">{i18n.t('libraries.mediaProbingBtn')}</span>
+              {:else}
+                <RefreshCw class="h-3 w-3" />
+                <span class="hidden sm:inline">
+                  {item.probed_count > 0 ? i18n.t('libraries.mediaRefreshBtn') : i18n.t('libraries.mediaProbeBtn')}
+                </span>
+              {/if}
+            </button>
+          {/if}
         </div>
 
         <p class="mt-2 text-[13px] font-medium text-emerald-600 dark:text-emerald-400">

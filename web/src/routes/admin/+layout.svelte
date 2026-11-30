@@ -14,10 +14,15 @@
     pathname === '/admin/login' ||
       pathname === '/admin/login/' ||
       pathname === '/admin/setup' ||
-      pathname === '/admin/setup/'
+      pathname === '/admin/setup/' ||
+      pathname === '/admin/oidc/callback' ||
+      pathname === '/admin/oidc/callback/'
   );
   const isSetupPage = $derived(pathname === '/admin/setup' || pathname === '/admin/setup/');
   const isLoginPage = $derived(pathname === '/admin/login' || pathname === '/admin/login/');
+  const isOIDCCallbackPage = $derived(
+    pathname === '/admin/oidc/callback' || pathname === '/admin/oidc/callback/'
+  );
 
   $effect(() => {
     if (!auth.initialized || auth.bootError) return;
@@ -35,6 +40,10 @@
       } else {
         void goto('/admin/login', { replaceState: true });
       }
+      return;
+    }
+
+    if (isOIDCCallbackPage) {
       return;
     }
 

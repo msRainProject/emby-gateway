@@ -1,5 +1,6 @@
 import { i18n } from './i18n/index.svelte';
 import type {
+  AccountChangePasswordResponse,
   AccountSummaryResponse,
   AggregatedMediaItemView,
   AggregatedMediaResponse,
@@ -13,11 +14,19 @@ import type {
   LibrariesAdminOverview,
   LibraryMappingItemPayload,
   LiveStatsEvent,
+  OIDCAccountStatusResponse,
+  OIDCExchangeResponse,
+  OIDCOptionsResponse,
+  OIDCProbeReport,
+  OIDCStartBindResponse,
+  OIDCTokenAuthMethod,
   OverviewResponse,
+  SearchDiagnosticReport,
   SessionView,
   SetupAdminRequest,
   SetupStatusResponse,
   SystemSettings,
+  UpdateSettingsPayload,
   UpdateUserPayload,
   UpdateVirtualLibraryPayload,
   UpstreamAccountPayload,
@@ -25,12 +34,16 @@ import type {
   UpstreamLibraryDetail,
   UpstreamListItem,
   UpstreamPayload,
+  UpstreamRolesPayload,
   UpstreamTestResult,
   UpstreamTransportCheck,
   UpstreamTransportTestResponse,
   UserListItem,
+  UserOIDCIdentity,
   UserPermissionPayload,
-  VirtualLibraryOverview
+  VirtualLibraryOverview,
+  WatchHistoryResponse,
+  WatchHistoryTab
 } from './types';
 
 export const TOKEN_KEY = 'relay_token';
@@ -170,6 +183,13 @@ export const api = {
       body: { username, password },
       auth: false
     }),
+  getOIDCOptions: () => request<OIDCOptionsResponse>('/auth/oidc/options', { auth: false }),
+  exchangeOIDCLogin: (code: string, clientVerifier: string) =>
+    request<OIDCExchangeResponse>('/auth/oidc/exchange', {
+      method: 'POST',
+      body: { code, client_verifier: clientVerifier },
+      auth: false
+    }),
   logout: () => request<void>('/auth/logout', { method: 'POST' }),
   getMe: () => request<AuthMeResponse>('/auth/me'),
 
@@ -182,6 +202,11 @@ export const api = {
     request<UpstreamListItem>('/upstreams', { method: 'POST', body }),
   updateUpstream: (id: string, body: UpstreamPayload) =>
     request<UpstreamListItem>(`/upstreams/${encodeURIComponent(id)}`, { method: 'PUT', body }),
+  updateUpstreamRoles: (id: string, body: UpstreamRolesPayload) =>
+    request<UpstreamListItem>(`/upstreams/${encodeURIComponent(id)}/roles`, {
+      method: 'PUT',
+      body
+    }),
   deleteUpstream: (id: string) =>
     request<void>(`/upstreams/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   saveUpstreamAccount: (upstreamId: string, body: UpstreamAccountPayload) =>
@@ -305,6 +330,11 @@ export const api = {
     request<{ revoked: number }>(`/users/${encodeURIComponent(id)}/revoke-tokens`, {
       method: 'POST'
     }),
+  adminUnbindUserOIDC: (id: string) =>
+    request<{ unlinked: boolean; revoked_tokens: number }>(
+      `/users/${encodeURIComponent(id)}/oidc`,
+      { method: 'DELETE' }
+    ),
   putUserPermission: (userId: string, body: UserPermissionPayload) =>
     request<unknown>(`/users/${encodeURIComponent(userId)}/permissions`, {
       method: 'PUT',
@@ -315,6 +345,56 @@ export const api = {
       `/users/${encodeURIComponent(userId)}/permissions/${encodeURIComponent(upstreamId)}`,
       { method: 'DELETE' }
     ),
+  getUserWatchHistory: (
+    userId: string,
+    params?: { tab?: WatchHistoryTab; limit?: number; offset?: number; q?: string }
+  ) => {
+    const sp = new URLSearchParams();
+    if (params?.tab) sp.set('tab', params.tab);
+    if (params?.limit) sp.set('limit', String(params.limit));
+    if (params?.offset) sp.set('offset', String(params.offset));
+    if (params?.q) sp.set('q', params.q);
+    const qs = sp.toString();
+    return request<WatchHistoryResponse>(
+      `/users/${encodeURIComponent(userId)}/watch-history${qs ? `?${qs}` : ''}`
+    );
+  },
+  setUserWatchPlayed: (userId: string, itemId: string, played: boolean) =>
+    request<Record<string, unknown>>(
+      `/users/${encodeURIComponent(userId)}/watch-history/${encodeURIComponent(itemId)}/played`,
+      { method: 'PUT', body: { played } }
+    ),
+  setUserWatchFavorite: (userId: string, itemId: string, favorite: boolean) =>
+    request<Record<string, unknown>>(
+      `/users/${encodeURIComponent(userId)}/watch-history/${encodeURIComponent(itemId)}/favorite`,
+      { method: 'PUT', body: { favorite } }
+    ),
+  deleteUserWatchHistory: (userId: string, itemId: string) =>
+    request<void>(
+      `/users/${encodeURIComponent(userId)}/watch-history/${encodeURIComponent(itemId)}`,
+      { method: 'DELETE' }
+    ),
+  fetchUserWatchPoster: async (
+    userId: string,
+    itemId: string,
+    maxWidth = 320,
+    signal?: AbortSignal
+  ): Promise<string | null> => {
+    const token = getStoredToken();
+    if (!token) return null;
+    try {
+      const res = await fetch(
+        `/api/v1/users/${encodeURIComponent(userId)}/watch-history/${encodeURIComponent(itemId)}/poster?maxWidth=${maxWidth}`,
+        { headers: { Authorization: `Bearer ${token}` }, signal }
+      );
+      if (!res.ok) return null;
+      const blob = await res.blob();
+      if (!blob || blob.size === 0) return null;
+      return URL.createObjectURL(blob);
+    } catch {
+      return null;
+    }
+  },
 
   // Devices
   listDevices: () => request<{ items: DeviceListItem[] }>('/devices'),
@@ -340,15 +420,94 @@ export const api = {
     return request<{ items: AuditLog[] }>(`/logs?${params.toString()}`);
   },
 
-  // Settings
+  // Settings & Search Diagnostics
   getSettings: () => request<SystemSettings>('/settings'),
-  updateSettings: (body: SystemSettings) =>
+  updateSettings: (body: UpdateSettingsPayload) =>
     request<SystemSettings>('/settings', { method: 'PUT', body }),
+  testOIDCSettings: (body?: {
+    oidc_issuer?: string;
+    oidc_client_id?: string;
+    oidc_client_secret?: string;
+    oidc_clear_client_secret?: boolean;
+    oidc_token_auth_method?: OIDCTokenAuthMethod;
+  }) => request<OIDCProbeReport>('/settings/oidc/test', { method: 'POST', body: body ?? {} }),
+  diagnoseSearch: (body: {
+    query: string;
+    mode?: 'items' | 'hints';
+    item_types?: string[];
+    virtual_library_id?: string;
+    limit?: number;
+    bypass_cache?: boolean;
+  }) => request<SearchDiagnosticReport>('/search/diagnose', { method: 'POST', body }),
 
   // Self-service User Account Portal
   getAccountSummary: () => request<AccountSummaryResponse>('/account/summary'),
   terminateAccountSession: (id: string) =>
-    request<void>(`/account/sessions/${encodeURIComponent(id)}/terminate`, { method: 'POST' })
+    request<void>(`/account/sessions/${encodeURIComponent(id)}/terminate`, { method: 'POST' }),
+  changeAccountPassword: (currentPassword: string, newPassword: string) =>
+    request<AccountChangePasswordResponse>('/account/password', {
+      method: 'POST',
+      body: { current_password: currentPassword, new_password: newPassword }
+    }),
+  getAccountOIDC: () => request<OIDCAccountStatusResponse>('/account/oidc'),
+  startAccountOIDCBind: (body: {
+    current_password: string;
+    client_challenge: string;
+    return_to?: string;
+  }) => request<OIDCStartBindResponse>('/account/oidc/bind/start', { method: 'POST', body }),
+  completeAccountOIDCBind: (code: string, clientVerifier: string) =>
+    request<UserOIDCIdentity>('/account/oidc/bind/complete', {
+      method: 'POST',
+      body: { code, client_verifier: clientVerifier }
+    }),
+  deleteAccountOIDC: (id: string) =>
+    request<void>(`/account/oidc/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  getAccountWatchHistory: (params?: {
+    tab?: WatchHistoryTab;
+    limit?: number;
+    offset?: number;
+    q?: string;
+  }) => {
+    const sp = new URLSearchParams();
+    if (params?.tab) sp.set('tab', params.tab);
+    if (params?.limit) sp.set('limit', String(params.limit));
+    if (params?.offset) sp.set('offset', String(params.offset));
+    if (params?.q) sp.set('q', params.q);
+    const qs = sp.toString();
+    return request<WatchHistoryResponse>(`/account/watch-history${qs ? `?${qs}` : ''}`);
+  },
+  setAccountWatchPlayed: (itemId: string, played: boolean) =>
+    request<Record<string, unknown>>(
+      `/account/watch-history/${encodeURIComponent(itemId)}/played`,
+      { method: 'PUT', body: { played } }
+    ),
+  setAccountWatchFavorite: (itemId: string, favorite: boolean) =>
+    request<Record<string, unknown>>(
+      `/account/watch-history/${encodeURIComponent(itemId)}/favorite`,
+      { method: 'PUT', body: { favorite } }
+    ),
+  deleteAccountWatchHistory: (itemId: string) =>
+    request<void>(`/account/watch-history/${encodeURIComponent(itemId)}`, { method: 'DELETE' }),
+  fetchAccountWatchPoster: async (
+    itemId: string,
+    maxWidth = 320,
+    signal?: AbortSignal
+  ): Promise<string | null> => {
+    const token = getStoredToken();
+    if (!token) return null;
+    try {
+      const res = await fetch(
+        `/api/v1/account/watch-history/${encodeURIComponent(itemId)}/poster?maxWidth=${maxWidth}`,
+        { headers: { Authorization: `Bearer ${token}` }, signal }
+      );
+      if (!res.ok) return null;
+      const blob = await res.blob();
+      if (!blob || blob.size === 0) return null;
+      return URL.createObjectURL(blob);
+    } catch {
+      return null;
+    }
+  }
 };
 
 export interface StatsSubscription {

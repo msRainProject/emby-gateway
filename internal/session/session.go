@@ -11,6 +11,7 @@ import (
 
 	"relay/internal/quota"
 	"relay/internal/storage"
+	"relay/internal/userstate"
 )
 
 var (
@@ -24,8 +25,9 @@ var (
 // active stream cancellation leases, heartbeat/progress updates, playback history recording,
 // and explicit termination.
 type Manager struct {
-	store *storage.Store
-	quota *quota.Manager
+	store     *storage.Store
+	quota     *quota.Manager
+	userState *userstate.Service
 
 	leaseMu sync.RWMutex
 	leases  map[string]map[uint64]context.CancelFunc
@@ -68,6 +70,25 @@ func NewManager(store *storage.Store, qm *quota.Manager) *Manager {
 		qm.SetLeaseProvider(m)
 	}
 	return m
+}
+
+// SetUserStateService binds the authoritative local UserState service for recording
+// per-user watch history, completion thresholds, and multi-device conflict resolution.
+func (m *Manager) SetUserStateService(us *userstate.Service) {
+	if m != nil {
+		m.userState = us
+	}
+}
+
+func (m *Manager) resolveSessionEditionTag(ctx context.Context, sess *storage.PlaybackSession) string {
+	if m == nil || m.store == nil || sess == nil || sess.VirtualMediaSourceID == "" {
+		return ""
+	}
+	ms, err := m.store.GetMediaSourceByID(ctx, sess.VirtualMediaSourceID)
+	if err != nil || ms == nil {
+		return ""
+	}
+	return ms.EditionTag
 }
 
 // SetUpstreamStreamURL binds an ephemeral in-memory upstream DirectStreamUrl to sessionID.
@@ -304,8 +325,16 @@ func (m *Manager) CreateBoundSession(ctx context.Context, sess *storage.Playback
 	if sess == nil {
 		return nil, errors.New("playback session is nil")
 	}
-	if err := m.quota.Reserve(ctx, sess); err != nil {
+	replaced, err := m.quota.Reserve(ctx, sess)
+	if err != nil {
 		return nil, err
+	}
+	for _, id := range replaced {
+		if id == "" || (sess != nil && id == sess.ID) {
+			continue
+		}
+		m.CancelStreams(id)
+		m.deleteUpstreamStreamURL(id)
 	}
 	return sess, nil
 }
@@ -371,6 +400,23 @@ func (m *Manager) MarkPlaying(ctx context.Context, sessionID, userID string, pos
 	if !updated {
 		return nil, ErrSessionInactive
 	}
+	if m.userState != nil && sess.VirtualItemID != "" {
+		if _, err := m.userState.RecordPlaybackEvent(ctx, userstate.PlaybackEvent{
+			UserID:        sess.UserID,
+			GatewayItemID: sess.VirtualItemID,
+			SessionID:     sess.ID,
+			DeviceID:      sess.DeviceID,
+			UpstreamID:    sess.UpstreamID,
+			MediaSourceID: sess.VirtualMediaSourceID,
+			EditionTag:    m.resolveSessionEditionTag(ctx, sess),
+			PositionTicks: posTicks,
+			RuntimeTicks:  sess.RuntimeTicks,
+			EventType:     userstate.EventPlaying,
+			OccurredAt:    time.Now().UTC(),
+		}); err != nil {
+			return nil, err
+		}
+	}
 	return m.store.GetPlaybackSession(ctx, sessionID)
 }
 
@@ -395,7 +441,26 @@ func (m *Manager) ReportProgress(ctx context.Context, sessionID, userID string, 
 	if !updated {
 		return nil, ErrSessionInactive
 	}
-	if posTicks > 0 {
+	if m.userState != nil && sess.VirtualItemID != "" {
+		if posTicks >= 0 {
+			if _, err := m.userState.RecordPlaybackEvent(ctx, userstate.PlaybackEvent{
+				UserID:        sess.UserID,
+				GatewayItemID: sess.VirtualItemID,
+				SessionID:     sess.ID,
+				DeviceID:      sess.DeviceID,
+				UpstreamID:    sess.UpstreamID,
+				MediaSourceID: sess.VirtualMediaSourceID,
+				EditionTag:    m.resolveSessionEditionTag(ctx, sess),
+				PositionTicks: posTicks,
+				RuntimeTicks:  sess.RuntimeTicks,
+				IsPaused:      paused,
+				EventType:     userstate.EventProgress,
+				OccurredAt:    time.Now().UTC(),
+			}); err != nil {
+				return nil, err
+			}
+		}
+	} else if posTicks > 0 {
 		played := isCompleted(posTicks, sess.RuntimeTicks)
 		if err := m.store.UpsertPlaybackHistory(ctx, sess.UserID, sess.VirtualItemID, posTicks, played, false); err != nil {
 			return nil, err
@@ -424,8 +489,44 @@ func (m *Manager) Stop(ctx context.Context, sessionID, userID string, posTicks i
 		if finalPos < 0 {
 			finalPos = sess.PositionTicks
 		}
-		played := isCompleted(finalPos, sess.RuntimeTicks)
-		if err := m.store.UpsertPlaybackHistory(ctx, sess.UserID, sess.VirtualItemID, finalPos, played, played); err != nil {
+		if m.userState != nil && sess.VirtualItemID != "" {
+			if _, err := m.userState.RecordPlaybackEvent(ctx, userstate.PlaybackEvent{
+				UserID:        sess.UserID,
+				GatewayItemID: sess.VirtualItemID,
+				SessionID:     sess.ID,
+				DeviceID:      sess.DeviceID,
+				UpstreamID:    sess.UpstreamID,
+				MediaSourceID: sess.VirtualMediaSourceID,
+				EditionTag:    m.resolveSessionEditionTag(ctx, sess),
+				PositionTicks: finalPos,
+				RuntimeTicks:  sess.RuntimeTicks,
+				EventType:     userstate.EventStopped,
+				OccurredAt:    time.Now().UTC(),
+			}); err != nil {
+				return nil, err
+			}
+		} else {
+			played := isCompleted(finalPos, sess.RuntimeTicks)
+			if err := m.store.UpsertPlaybackHistory(ctx, sess.UserID, sess.VirtualItemID, finalPos, played, played); err != nil {
+				return nil, err
+			}
+		}
+	} else if m.userState != nil && sess.VirtualItemID != "" && posTicks >= 0 {
+		// Idempotent repeat Stop or Stop after idle-reap: still record final local position;
+		// PlayCountedSessionID prevents duplicate play_count increments within the same session.
+		if _, err := m.userState.RecordPlaybackEvent(ctx, userstate.PlaybackEvent{
+			UserID:        sess.UserID,
+			GatewayItemID: sess.VirtualItemID,
+			SessionID:     sess.ID,
+			DeviceID:      sess.DeviceID,
+			UpstreamID:    sess.UpstreamID,
+			MediaSourceID: sess.VirtualMediaSourceID,
+			EditionTag:    m.resolveSessionEditionTag(ctx, sess),
+			PositionTicks: posTicks,
+			RuntimeTicks:  sess.RuntimeTicks,
+			EventType:     userstate.EventStopped,
+			OccurredAt:    time.Now().UTC(),
+		}); err != nil {
 			return nil, err
 		}
 	}

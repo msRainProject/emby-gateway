@@ -278,8 +278,14 @@ func TestSessionLifecyclePlayingProgressTouchAndStop(t *testing.T) {
 		t.Fatalf("CreateBoundSession: %v", err)
 	}
 
-	// Quota limit is 1, so a second bound session must fail until stopped.
-	if _, err := fix.sm.CreateBoundSession(ctx, fix.newAliceSession()); !errors.Is(err, storage.ErrQuotaExceeded) {
+	// Quota limit is 1, so a second bound session for a different item must fail until stopped.
+	other := fix.newAliceSession()
+	other.VirtualItemID = fix.itemBID
+	other.VirtualMediaSourceID = fix.msB1ID
+	other.UpstreamItemID = "up-item-B"
+	other.UpstreamMediaSourceID = "up-ms-B1"
+	other.ItemTitle = "Movie B"
+	if _, err := fix.sm.CreateBoundSession(ctx, other); !errors.Is(err, storage.ErrQuotaExceeded) {
 		t.Fatalf("expected storage.ErrQuotaExceeded, got %v", err)
 	}
 
@@ -401,6 +407,30 @@ func TestSessionLifecyclePlayingProgressTouchAndStop(t *testing.T) {
 	}
 	if stoppedNeg.PositionTicks != 2_500_000 {
 		t.Fatalf("expected preserved PositionTicks=2500000, got %d", stoppedNeg.PositionTicks)
+	}
+}
+
+func TestCreateBoundSessionReplacesSameItemReservation(t *testing.T) {
+	ctx := context.Background()
+	fix := setupSessionFixture(t, 1)
+
+	first, err := fix.sm.CreateBoundSession(ctx, fix.newAliceSession())
+	if err != nil {
+		t.Fatalf("CreateBoundSession(first): %v", err)
+	}
+	second, err := fix.sm.CreateBoundSession(ctx, fix.newAliceSession())
+	if err != nil {
+		t.Fatalf("CreateBoundSession(second same item): %v", err)
+	}
+	if second.ID == first.ID {
+		t.Fatalf("expected a new session id, got %q", second.ID)
+	}
+	got, err := fix.store.GetPlaybackSession(ctx, first.ID)
+	if err != nil {
+		t.Fatalf("GetPlaybackSession(first): %v", err)
+	}
+	if got.State != "stopped" {
+		t.Fatalf("replaced session state=%q, want stopped", got.State)
 	}
 }
 

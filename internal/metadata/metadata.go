@@ -33,6 +33,10 @@ type RewriteOptions struct {
 	VirtualLibraryID  string
 	KnownSeriesVID    string
 	KnownSeasonVID    string
+	DisableDedup      bool
+	TargetVirtualID   string
+	MatchConfidence   float64
+	MatchMethod       string
 }
 
 // Mapper manages persistent VirtualItemID & MediaSourceID mappings and rewrites Emby DTOs.
@@ -154,7 +158,18 @@ func (m *Mapper) RewriteItemWithOptions(ctx context.Context, upstreamID, serverI
 	}
 
 	vi := extractVirtualItem(item, parentVID, seriesVID, seasonVID)
-	vid, err := m.store.ResolveOrCreateVirtualItem(ctx, upstreamID, rawID, opts.UpstreamLibraryID, vi)
+	var (
+		vid string
+		err error
+	)
+	switch {
+	case opts.TargetVirtualID != "":
+		vid, err = m.store.AttachUpstreamToVirtualItem(ctx, opts.TargetVirtualID, upstreamID, rawID, opts.UpstreamLibraryID, vi, opts.MatchConfidence, opts.MatchMethod)
+	case opts.DisableDedup:
+		vid, err = m.store.ResolveOrCreateVirtualItemWithDedup(ctx, upstreamID, rawID, opts.UpstreamLibraryID, vi, false)
+	default:
+		vid, err = m.store.ResolveOrCreateVirtualItem(ctx, upstreamID, rawID, opts.UpstreamLibraryID, vi)
+	}
 	if err != nil {
 		return "", fmt.Errorf("resolve virtual item %s: %w", rawID, err)
 	}
@@ -422,11 +437,54 @@ func BuildBaseItemDTO(vi storage.VirtualItem, serverID, parentLibraryID string) 
 	}
 	dto["ImageTags"] = imageTags
 	dto["BackdropImageTags"] = []any{}
+
+	// Restore minimal display snapshot fields stored on demand in metadata_json
+	// (strictly non-personal media metadata; never UserData).
+	if vi.MetadataJSON != "" && vi.MetadataJSON != "{}" {
+		var snap map[string]any
+		if json.Unmarshal([]byte(vi.MetadataJSON), &snap) == nil && len(snap) > 0 {
+			for _, k := range []string{
+				"SeriesName",
+				"SeasonName",
+				"SeriesPrimaryImageTag",
+				"BackdropImageTags",
+				"ParentBackdropImageTags",
+				"ParentLogoImageTag",
+				"ParentThumbImageTag",
+				"PrimaryImageAspectRatio",
+				"OfficialRating",
+				"IndexNumberEnd",
+				"Container",
+				"LocationType",
+				"AirsBeforeSeasonNumber",
+				"AirsBeforeEpisodeNumber",
+			} {
+				if v, ok := snap[k]; ok && v != nil {
+					dto[k] = v
+				}
+			}
+			if vi.SeriesVirtualID != "" {
+				if _, ok := dto["ParentBackdropImageTags"]; ok {
+					dto["ParentBackdropItemId"] = vi.SeriesVirtualID
+				}
+				if _, ok := dto["ParentLogoImageTag"]; ok {
+					dto["ParentLogoItemId"] = vi.SeriesVirtualID
+				}
+				if _, ok := dto["ParentThumbImageTag"]; ok {
+					dto["ParentThumbItemId"] = vi.SeriesVirtualID
+				}
+			}
+		}
+	}
+
 	dto["UserData"] = map[string]any{
 		"PlaybackPositionTicks": int64(0),
 		"PlayCount":             0,
 		"IsFavorite":            false,
 		"Played":                false,
+		"PlayedPercentage":      float64(0),
+		"Key":                   vi.ID,
+		"ItemId":                vi.ID,
 	}
 
 	return dto
@@ -572,9 +630,20 @@ func extractVirtualItem(item map[string]any, parentVID, seriesVID, seasonVID str
 	}
 	seasonNum := intVal(item["ParentIndexNumber"])
 	episodeNum := intVal(item["IndexNumber"])
+	episodeEnd := intVal(item["IndexNumberEnd"])
 	if strings.EqualFold(itemType, "Season") {
 		seasonNum = intVal(item["IndexNumber"])
 		episodeNum = 0
+		episodeEnd = 0
+	}
+	editionTag := matcher.ExtractEditionTag(title)
+	if strings.EqualFold(itemType, "Episode") && episodeNum > 0 && episodeEnd > episodeNum {
+		packTag := fmt.Sprintf("ep_end_%d", episodeEnd)
+		if editionTag == "" {
+			editionTag = packTag
+		} else {
+			editionTag = editionTag + ":" + packTag
+		}
 	}
 
 	imgTagsJSON := "{}"
@@ -595,7 +664,7 @@ func extractVirtualItem(item map[string]any, parentVID, seriesVID, seasonVID str
 		DateCreated:     stringVal(item["DateCreated"]),
 		PremiereDate:    stringVal(item["PremiereDate"]),
 		CommunityRating: floatVal(item["CommunityRating"]),
-		EditionTag:      matcher.ExtractEditionTag(title),
+		EditionTag:      editionTag,
 		Overview:        stringVal(item["Overview"]),
 		ImageTagsJSON:   imgTagsJSON,
 		ParentVirtualID: parentVID,
@@ -603,10 +672,11 @@ func extractVirtualItem(item map[string]any, parentVID, seriesVID, seasonVID str
 		SeasonVirtualID: seasonVID,
 		SeasonNumber:    seasonNum,
 		EpisodeNumber:   episodeNum,
+		MetadataJSON:    extractDisplaySnapshotJSON(item),
 	}
 	if pids, ok := item["ProviderIds"].(map[string]any); ok {
 		for k, v := range pids {
-			val := strings.TrimSpace(stringVal(v))
+			val := storage.CleanProviderID(stringVal(v))
 			if val == "" {
 				continue
 			}
@@ -623,59 +693,269 @@ func extractVirtualItem(item map[string]any, parentVID, seriesVID, seasonVID str
 	return vi
 }
 
+func extractDisplaySnapshotJSON(item map[string]any) string {
+	if item == nil {
+		return "{}"
+	}
+	snap := make(map[string]any, 8)
+	for _, k := range []string{
+		"SeriesName",
+		"SeasonName",
+		"SeriesPrimaryImageTag",
+		"OfficialRating",
+		"Container",
+		"LocationType",
+		"ParentLogoImageTag",
+		"ParentThumbImageTag",
+	} {
+		if s := strings.TrimSpace(stringVal(item[k])); s != "" {
+			snap[k] = s
+		}
+	}
+	for _, k := range []string{"BackdropImageTags", "ParentBackdropImageTags"} {
+		if arr, ok := item[k].([]any); ok && len(arr) > 0 {
+			tags := make([]string, 0, len(arr))
+			for _, elem := range arr {
+				if s := strings.TrimSpace(stringVal(elem)); s != "" {
+					tags = append(tags, s)
+				}
+			}
+			if len(tags) > 0 {
+				snap[k] = tags
+			}
+		}
+	}
+	if ratio := floatVal(item["PrimaryImageAspectRatio"]); ratio > 0 {
+		snap["PrimaryImageAspectRatio"] = ratio
+	}
+	for _, k := range []string{"IndexNumberEnd", "AirsBeforeSeasonNumber", "AirsBeforeEpisodeNumber"} {
+		if v := intVal(item[k]); v > 0 {
+			snap[k] = v
+		}
+	}
+	if len(snap) == 0 {
+		return "{}"
+	}
+	raw, err := json.Marshal(snap)
+	if err != nil {
+		return "{}"
+	}
+	return string(raw)
+}
+
 func extractMediaSource(virtualItemID, upstreamID, upstreamItemID, rawMSID string, ms map[string]any) *storage.MediaSourceRecord {
 	msName := stringVal(ms["Name"])
+	fallbackText := buildMediaFallbackText(msName, stringVal(ms["Path"]))
 	rec := &storage.MediaSourceRecord{
 		VirtualItemID:         virtualItemID,
 		UpstreamID:            upstreamID,
 		UpstreamItemID:        upstreamItemID,
 		UpstreamMediaSourceID: rawMSID,
-		Container:             strings.ToLower(stringVal(ms["Container"])),
+		Container:             strings.ToLower(strings.TrimSpace(stringVal(ms["Container"]))),
 		Protocol:              "Http",
 		Bitrate:               int64Val(ms["Bitrate"]),
 		SizeBytes:             int64Val(ms["Size"]),
+		SupportsDirectPlay:    extractSupportsDirectPlay(ms),
 		EditionTag:            matcher.ExtractEditionTag(msName),
 	}
-	var videoDisplayTitle string
+	var (
+		hasVideoStream      bool
+		hdrResolvedByStream bool
+		videoDisplayTitle   string
+		primaryAudioDefault bool
+	)
 	if streams, ok := ms["MediaStreams"].([]any); ok {
 		for _, elem := range streams {
 			sm, ok := elem.(map[string]any)
-			if !ok {
+			if !ok || sm == nil {
 				continue
 			}
-			switch strings.ToLower(stringVal(sm["Type"])) {
+			switch strings.ToLower(strings.TrimSpace(stringVal(sm["Type"]))) {
 			case "video":
-				if rec.VideoCodec == "" {
-					rec.VideoCodec = strings.ToLower(stringVal(sm["Codec"]))
+				codec := normalizeVideoCodec(stringVal(sm["Codec"]))
+				if isEmbeddedImageCodec(codec) {
+					continue
+				}
+				if !hasVideoStream {
+					hasVideoStream = true
+					rec.VideoCodec = codec
 					rec.Width = intVal(sm["Width"])
 					rec.Height = intVal(sm["Height"])
+					if rec.Bitrate <= 0 {
+						if vbr := firstPositiveInt64(int64Val(sm["BitRate"]), int64Val(sm["Bitrate"])); vbr > 0 {
+							rec.Bitrate = vbr
+						}
+					}
 					videoDisplayTitle = firstNonEmptyStr(stringVal(sm["DisplayTitle"]), stringVal(sm["Title"]))
-					rec.HDRFormat = normalizeHDRFormat(
+					rec.HDRFormat, hdrResolvedByStream = normalizeHDRFromStream(
 						stringVal(sm["VideoRangeType"]),
 						stringVal(sm["VideoRange"]),
 						videoDisplayTitle,
-						msName,
+						fallbackText,
 					)
 				}
 			case "audio":
-				if rec.AudioCodec == "" {
-					rec.AudioCodec = strings.ToLower(stringVal(sm["Codec"]))
+				rec.AudioTracks++
+				codec := normalizeAudioCodec(stringVal(sm["Codec"]))
+				if codec != "" && (rec.AudioCodec == "" || (!primaryAudioDefault && boolVal(sm["IsDefault"]))) {
+					rec.AudioCodec = codec
+					if boolVal(sm["IsDefault"]) {
+						primaryAudioDefault = true
+					}
 				}
 			case "subtitle":
 				rec.SubtitleCount++
 			}
 		}
 	}
+	// Filename/source-name markers are strictly secondary fallbacks when MediaStreams
+	// omits dimensions, codec, or HDR metadata; they never override real stream fields.
 	if rec.Width == 0 && rec.Height == 0 {
-		rec.Height = inferHeightFromText(firstNonEmptyStr(videoDisplayTitle, msName))
+		rec.Height = inferHeightFromText(videoDisplayTitle)
+		if rec.Height == 0 {
+			rec.Height = inferHeightFromText(fallbackText)
+		}
 	}
-	if rec.HDRFormat == "" {
-		rec.HDRFormat = normalizeHDRFormat("", "", videoDisplayTitle, msName)
+	if rec.VideoCodec == "" {
+		rec.VideoCodec = inferVideoCodecFromText(videoDisplayTitle)
+		if rec.VideoCodec == "" {
+			rec.VideoCodec = inferVideoCodecFromText(fallbackText)
+		}
+	}
+	if !hdrResolvedByStream && rec.HDRFormat == "" {
+		rec.HDRFormat = detectHDRFromText(fallbackText)
 	}
 	// Never persist raw unredacted upstream MediaSource payloads (which may contain upstream
 	// tokens, OpenToken, RequiredHttpHeaders, or private paths) into plaintext SQLite.
 	rec.RawSourceJSON = "{}"
 	return rec
+}
+
+func extractSupportsDirectPlay(ms map[string]any) bool {
+	raw, exists := ms["SupportsDirectPlay"]
+	if !exists || raw == nil {
+		return true
+	}
+	switch v := raw.(type) {
+	case bool:
+		return v
+	case string:
+		trimmed := strings.TrimSpace(v)
+		if strings.EqualFold(trimmed, "false") || trimmed == "0" {
+			return false
+		}
+		if strings.EqualFold(trimmed, "true") || trimmed == "1" {
+			return true
+		}
+	}
+	return true
+}
+
+func boolVal(v any) bool {
+	switch b := v.(type) {
+	case bool:
+		return b
+	case string:
+		return strings.EqualFold(strings.TrimSpace(b), "true")
+	}
+	return false
+}
+
+func firstPositiveInt64(vals ...int64) int64 {
+	for _, v := range vals {
+		if v > 0 {
+			return v
+		}
+	}
+	return 0
+}
+
+func buildMediaFallbackText(msName, rawPath string) string {
+	name := strings.TrimSpace(msName)
+	base := baseFilename(rawPath)
+	switch {
+	case name == "":
+		return base
+	case base == "":
+		return name
+	case strings.Contains(strings.ToLower(name), strings.ToLower(base)):
+		return name
+	default:
+		return name + " " + base
+	}
+}
+
+func baseFilename(rawPath string) string {
+	trimmed := strings.TrimSpace(rawPath)
+	if trimmed == "" {
+		return ""
+	}
+	// Normalize Windows separators so only the file name (never parent folder names) is inspected.
+	normalized := strings.ReplaceAll(trimmed, "\\", "/")
+	base := path.Base(normalized)
+	if base == "." || base == "/" {
+		return ""
+	}
+	return base
+}
+
+func normalizeVideoCodec(raw string) string {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if s == "" {
+		return ""
+	}
+	switch s {
+	case "h.264", "h264", "x264", "avc", "avc1":
+		return "h264"
+	case "h.265", "h265", "x265", "hevc", "hev1", "hvc1":
+		return "hevc"
+	case "av1", "av01":
+		return "av1"
+	case "vp9", "vp09":
+		return "vp9"
+	case "vp8":
+		return "vp8"
+	case "mpeg2video", "mpeg2":
+		return "mpeg2"
+	case "mpeg4":
+		return "mpeg4"
+	case "vc-1", "vc1":
+		return "vc1"
+	default:
+		return s
+	}
+}
+
+func normalizeAudioCodec(raw string) string {
+	return strings.ToLower(strings.TrimSpace(raw))
+}
+
+func isEmbeddedImageCodec(codec string) bool {
+	switch codec {
+	case "mjpeg", "png", "jpeg", "jpg", "webp", "bmp", "gif":
+		return true
+	default:
+		return false
+	}
+}
+
+func inferVideoCodecFromText(text string) string {
+	lower := strings.ToLower(text)
+	if strings.TrimSpace(lower) == "" {
+		return ""
+	}
+	switch {
+	case containsToken(lower, "av1") || containsToken(lower, "av01"):
+		return "av1"
+	case containsToken(lower, "hevc") || containsToken(lower, "h265") || containsToken(lower, "x265") || strings.Contains(lower, "h.265"):
+		return "hevc"
+	case containsToken(lower, "h264") || containsToken(lower, "x264") || containsToken(lower, "avc") || strings.Contains(lower, "h.264"):
+		return "h264"
+	case containsToken(lower, "vp9"):
+		return "vp9"
+	default:
+		return ""
+	}
 }
 
 func firstNonEmptyStr(vals ...string) string {
@@ -687,7 +967,10 @@ func firstNonEmptyStr(vals ...string) string {
 	return ""
 }
 
-func normalizeHDRFormat(videoRangeType, videoRange, displayTitle, sourceName string) string {
+// normalizeHDRFromStream extracts HDR format from real video stream fields first.
+// The second return value is true when the video stream explicitly established HDR or SDR
+// (preventing filename fallback from overriding real stream metadata).
+func normalizeHDRFromStream(videoRangeType, videoRange, displayTitle, fallbackText string) (string, bool) {
 	explicitSDR := false
 	for _, raw := range []string{videoRangeType, videoRange} {
 		s := strings.ToLower(strings.TrimSpace(raw))
@@ -699,30 +982,40 @@ func normalizeHDRFormat(videoRangeType, videoRange, displayTitle, sourceName str
 			continue
 		}
 		switch {
-		case strings.Contains(s, "doviwithhdr10plus") || (strings.Contains(s, "dovi") && strings.Contains(s, "hdr10+")):
-			return "Dolby Vision / HDR10+"
-		case strings.Contains(s, "doviwithhdr10") || (strings.Contains(s, "dovi") && strings.Contains(s, "hdr10")):
-			return "Dolby Vision / HDR10"
+		case strings.Contains(s, "doviwithhdr10plus") || ((strings.Contains(s, "dovi") || strings.Contains(s, "dolby")) && (strings.Contains(s, "hdr10+") || strings.Contains(s, "hdr10plus"))):
+			return "Dolby Vision / HDR10+", true
+		case strings.Contains(s, "doviwithhdr10") || ((strings.Contains(s, "dovi") || strings.Contains(s, "dolby")) && strings.Contains(s, "hdr10")):
+			return "Dolby Vision / HDR10", true
 		case strings.Contains(s, "dovi") || strings.Contains(s, "dolby"):
-			return "Dolby Vision"
+			return "Dolby Vision", true
 		case strings.Contains(s, "hdr10plus") || strings.Contains(s, "hdr10+"):
-			return "HDR10+"
+			return "HDR10+", true
 		case strings.Contains(s, "hdr10"):
-			return "HDR10"
+			return "HDR10", true
 		case strings.Contains(s, "hlg"):
-			return "HLG"
+			return "HLG", true
 		case strings.Contains(s, "hdr"):
-			// If generic "HDR", check displayTitle/sourceName for a more specific subtype before falling back.
-			if specific := detectHDRFromText(displayTitle + " " + sourceName); specific != "" {
-				return specific
+			// Generic "HDR" on the video stream: check stream displayTitle first, then fallbackText
+			// for a more specific HDR subtype before returning generic "HDR".
+			if specific := detectHDRFromText(displayTitle); specific != "" {
+				return specific, true
 			}
-			return "HDR"
+			if specific := detectHDRFromText(fallbackText); specific != "" {
+				return specific, true
+			}
+			return "HDR", true
 		}
 	}
 	if explicitSDR {
-		return ""
+		return "", true
 	}
-	return detectHDRFromText(displayTitle + " " + sourceName)
+	if specific := detectHDRFromText(displayTitle); specific != "" {
+		return specific, true
+	}
+	if containsToken(strings.ToLower(displayTitle), "sdr") {
+		return "", true
+	}
+	return "", false
 }
 
 func detectHDRFromText(text string) string {
@@ -762,6 +1055,8 @@ func detectHDRFromText(text string) string {
 func inferHeightFromText(text string) int {
 	lower := strings.ToLower(text)
 	switch {
+	case strings.Contains(lower, "4320p") || containsToken(lower, "8k"):
+		return 4320
 	case strings.Contains(lower, "2160p") || containsToken(lower, "4k") || containsToken(lower, "uhd"):
 		return 2160
 	case strings.Contains(lower, "1440p") || containsToken(lower, "2k"):
@@ -805,9 +1100,11 @@ func isAlphaNum(b byte) bool {
 }
 
 // ResolutionLabel converts video dimensions into a concise human-readable resolution tag,
-// handling letterboxed 4K/1080p aspect ratios accurately via width checks.
+// handling letterboxed 8K/4K/1080p aspect ratios accurately via width checks.
 func ResolutionLabel(width, height int) string {
 	switch {
+	case width >= 7000 || height >= 4000:
+		return "8K"
 	case width >= 3800 || height >= 2000:
 		return "4K"
 	case width >= 2500 || height >= 1400:

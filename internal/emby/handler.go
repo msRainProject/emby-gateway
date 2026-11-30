@@ -114,11 +114,23 @@ func (h *Handler) RegisterRoutes(r chi.Router) {
 			r.Get("/Items", h.handleItems)
 
 			r.Get("/Users/{userId}/Items/Latest", h.handleUserItemsLatest)
+			r.Get("/Items/Latest", h.handleItemsLatest)
 			r.Get("/Users/{userId}/Items/Resume", h.handleUserItemsResume)
+			r.Get("/Items/Resume", h.handleItemsResume)
 			r.Get("/Users/{userId}/Items/{itemId}", h.handleUserItemScoped)
 			r.Get("/Items/{itemId}", h.handleItem)
 
+			r.Get("/Genres", h.handleGenres)
+			r.Get("/Genres/{name}", h.handleGenreByName)
+			r.Get("/Users/{userId}/Genres", h.handleUserGenresScoped)
+			r.Get("/Users/{userId}/Genres/{name}", h.handleUserGenreByNameScoped)
+			r.Get("/Persons", h.handlePersons)
+			r.Get("/Persons/{name}", h.handlePersonByName)
+			r.Get("/Users/{userId}/Persons", h.handleUserPersonsScoped)
+			r.Get("/Users/{userId}/Persons/{name}", h.handleUserPersonByNameScoped)
+
 			r.Get("/Shows/NextUp", h.handleShowsNextUp)
+			r.Get("/Users/{userId}/Shows/NextUp", h.handleUserShowsNextUp)
 			r.Get("/Shows/{itemId}/Seasons", h.handleShowSeasons)
 			r.Get("/Shows/{itemId}/Episodes", h.handleShowEpisodes)
 
@@ -828,6 +840,18 @@ func (h *Handler) handleUserItemsLatest(w http.ResponseWriter, r *http.Request) 
 	if !ok {
 		return
 	}
+	h.serveItemsLatest(w, r, ac)
+}
+
+func (h *Handler) handleItemsLatest(w http.ResponseWriter, r *http.Request) {
+	ac, ok := h.requireSelfQueryUser(w, r)
+	if !ok {
+		return
+	}
+	h.serveItemsLatest(w, r, ac)
+}
+
+func (h *Handler) serveItemsLatest(w http.ResponseWriter, r *http.Request, ac embyAuthContext) {
 	if h.deps.Federation == nil {
 		writeEmbyError(w, http.StatusServiceUnavailable, "service_unavailable", "federation service unavailable")
 		return
@@ -848,6 +872,18 @@ func (h *Handler) handleUserItemsResume(w http.ResponseWriter, r *http.Request) 
 	if !ok {
 		return
 	}
+	h.serveItemsResume(w, r, ac)
+}
+
+func (h *Handler) handleItemsResume(w http.ResponseWriter, r *http.Request) {
+	ac, ok := h.requireSelfQueryUser(w, r)
+	if !ok {
+		return
+	}
+	h.serveItemsResume(w, r, ac)
+}
+
+func (h *Handler) serveItemsResume(w http.ResponseWriter, r *http.Request, ac embyAuthContext) {
 	if h.deps.Federation == nil {
 		writeEmbyError(w, http.StatusServiceUnavailable, "service_unavailable", "federation service unavailable")
 		return
@@ -858,6 +894,134 @@ func (h *Handler) handleUserItemsResume(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	writeJSON(w, http.StatusOK, res)
+}
+
+func (h *Handler) handleGenres(w http.ResponseWriter, r *http.Request) {
+	ac, ok := h.requireSelfQueryUser(w, r)
+	if !ok {
+		return
+	}
+	h.serveGenres(w, r, ac)
+}
+
+func (h *Handler) handleUserGenresScoped(w http.ResponseWriter, r *http.Request) {
+	ac, ok := h.requireSelfUserParam(w, r)
+	if !ok {
+		return
+	}
+	h.serveGenres(w, r, ac)
+}
+
+func (h *Handler) serveGenres(w http.ResponseWriter, r *http.Request, ac embyAuthContext) {
+	if h.deps.Federation == nil {
+		writeEmbyError(w, http.StatusServiceUnavailable, "service_unavailable", "federation service unavailable")
+		return
+	}
+	res, err := h.deps.Federation.GetGenres(r.Context(), ac.User.ID, ac.Device, h.clientIP(r), r.URL.Query())
+	if err != nil {
+		h.writeFederationError(w, r, ac, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (h *Handler) handleGenreByName(w http.ResponseWriter, r *http.Request) {
+	ac, ok := h.requireSelfQueryUser(w, r)
+	if !ok {
+		return
+	}
+	h.serveGenreByName(w, r, ac)
+}
+
+func (h *Handler) handleUserGenreByNameScoped(w http.ResponseWriter, r *http.Request) {
+	ac, ok := h.requireSelfUserParam(w, r)
+	if !ok {
+		return
+	}
+	h.serveGenreByName(w, r, ac)
+}
+
+func (h *Handler) serveGenreByName(w http.ResponseWriter, r *http.Request, ac embyAuthContext) {
+	if h.deps.Federation == nil {
+		writeEmbyError(w, http.StatusServiceUnavailable, "service_unavailable", "federation service unavailable")
+		return
+	}
+	name := urlPathParamDecoded(r, "name")
+	res, err := h.deps.Federation.GetGenreByName(r.Context(), ac.User.ID, ac.Device, h.clientIP(r), name, r.URL.Query())
+	if err != nil {
+		h.writeFederationError(w, r, ac, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (h *Handler) handlePersons(w http.ResponseWriter, r *http.Request) {
+	ac, ok := h.requireSelfQueryUser(w, r)
+	if !ok {
+		return
+	}
+	h.servePersons(w, r, ac)
+}
+
+func (h *Handler) handleUserPersonsScoped(w http.ResponseWriter, r *http.Request) {
+	ac, ok := h.requireSelfUserParam(w, r)
+	if !ok {
+		return
+	}
+	h.servePersons(w, r, ac)
+}
+
+func (h *Handler) servePersons(w http.ResponseWriter, r *http.Request, ac embyAuthContext) {
+	if h.deps.Federation == nil {
+		writeEmbyError(w, http.StatusServiceUnavailable, "service_unavailable", "federation service unavailable")
+		return
+	}
+	res, err := h.deps.Federation.GetPersons(r.Context(), ac.User.ID, ac.Device, h.clientIP(r), r.URL.Query())
+	if err != nil {
+		h.writeFederationError(w, r, ac, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (h *Handler) handlePersonByName(w http.ResponseWriter, r *http.Request) {
+	ac, ok := h.requireSelfQueryUser(w, r)
+	if !ok {
+		return
+	}
+	h.servePersonByName(w, r, ac)
+}
+
+func (h *Handler) handleUserPersonByNameScoped(w http.ResponseWriter, r *http.Request) {
+	ac, ok := h.requireSelfUserParam(w, r)
+	if !ok {
+		return
+	}
+	h.servePersonByName(w, r, ac)
+}
+
+func (h *Handler) servePersonByName(w http.ResponseWriter, r *http.Request, ac embyAuthContext) {
+	if h.deps.Federation == nil {
+		writeEmbyError(w, http.StatusServiceUnavailable, "service_unavailable", "federation service unavailable")
+		return
+	}
+	name := urlPathParamDecoded(r, "name")
+	res, err := h.deps.Federation.GetPersonByName(r.Context(), ac.User.ID, ac.Device, h.clientIP(r), name, r.URL.Query())
+	if err != nil {
+		h.writeFederationError(w, r, ac, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func urlPathParamDecoded(r *http.Request, key string) string {
+	val := chi.URLParam(r, key)
+	if r != nil && r.URL != nil && r.URL.RawPath != "" && val != "" {
+		if unescaped, err := url.PathUnescape(val); err == nil {
+			return unescaped
+		}
+	}
+	return val
 }
 
 func (h *Handler) handleShowSeasons(w http.ResponseWriter, r *http.Request) {
@@ -901,6 +1065,18 @@ func (h *Handler) handleShowsNextUp(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	h.serveShowsNextUp(w, r, ac)
+}
+
+func (h *Handler) handleUserShowsNextUp(w http.ResponseWriter, r *http.Request) {
+	ac, ok := h.requireSelfUserParam(w, r)
+	if !ok {
+		return
+	}
+	h.serveShowsNextUp(w, r, ac)
+}
+
+func (h *Handler) serveShowsNextUp(w http.ResponseWriter, r *http.Request, ac embyAuthContext) {
 	if h.deps.Federation == nil {
 		writeEmbyError(w, http.StatusServiceUnavailable, "service_unavailable", "federation service unavailable")
 		return
@@ -1113,7 +1289,7 @@ func (h *Handler) serveStream(w http.ResponseWriter, r *http.Request, requireDow
 	}
 
 	h.deps.Proxy.ServeVideoStreamWithOptions(w, r, sess, cc, container, proxy.StreamOptions{
-		ForceProxy: playSessionID == "" || requireDownload,
+		ForceProxy: requireDownload,
 	})
 }
 
@@ -1228,10 +1404,8 @@ func (h *Handler) handlePlaybackEvent(subPath string) http.HandlerFunc {
 
 		q := r.URL.Query()
 		playSessionID := firstNonEmpty(extractStringFieldCI(payload, "PlaySessionId"), queryParamCI(q, "PlaySessionId"))
-		if playSessionID == "" {
-			writeEmbyError(w, http.StatusBadRequest, "missing_play_session_id", "PlaySessionId is required")
-			return
-		}
+		itemID := firstNonEmpty(extractStringFieldCI(payload, "ItemId"), queryParamCI(q, "ItemId"))
+		mediaSourceID := firstNonEmpty(extractStringFieldCI(payload, "MediaSourceId"), queryParamCI(q, "MediaSourceId"))
 
 		posTicks, hasPos := extractInt64FieldCI(payload, "PositionTicks")
 		if !hasPos {
@@ -1255,6 +1429,28 @@ func (h *Handler) handlePlaybackEvent(subPath string) http.HandlerFunc {
 					payload["IsPaused"] = isPaused
 				}
 			}
+		}
+
+		if playSessionID == "" {
+			if itemID != "" && h.deps.Federation != nil {
+				if err := h.deps.Federation.RecordDirectPlaybackEvent(
+					r.Context(),
+					ac.User.ID,
+					ac.Device,
+					itemID,
+					mediaSourceID,
+					subPath,
+					posTicks,
+					isPaused,
+				); err != nil {
+					h.writeFederationError(w, r, ac, err)
+					return
+				}
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
+			writeEmbyError(w, http.StatusBadRequest, "missing_play_session_id", "PlaySessionId is required")
+			return
 		}
 
 		var sess *storage.PlaybackSession
@@ -1577,6 +1773,38 @@ func (h *Handler) writeFederationError(w http.ResponseWriter, r *http.Request, a
 		return
 	case errors.Is(err, federation.ErrDownloadNotAllowed):
 		writeEmbyError(w, http.StatusForbidden, "download_not_allowed", "user is not authorized to download from this upstream")
+		return
+	case errors.Is(err, federation.ErrPrimaryCatalogUnavailable):
+		userID := ""
+		if ac.User != nil {
+			userID = ac.User.ID
+		}
+		reqPath := ""
+		if r != nil && r.URL != nil {
+			reqPath = r.URL.Path
+		}
+		h.deps.Logger.Warn("primary catalog server unavailable",
+			"user_id", userID,
+			"path", reqPath,
+			"err", err,
+		)
+		writeEmbyError(w, http.StatusServiceUnavailable, "primary_catalog_unavailable", "primary catalog server is not configured or not authorized for user")
+		return
+	case errors.Is(err, federation.ErrPrimaryCatalogOffline):
+		userID := ""
+		if ac.User != nil {
+			userID = ac.User.ID
+		}
+		reqPath := ""
+		if r != nil && r.URL != nil {
+			reqPath = r.URL.Path
+		}
+		h.deps.Logger.Warn("primary catalog server offline",
+			"user_id", userID,
+			"path", reqPath,
+			"err", err,
+		)
+		writeEmbyError(w, http.StatusServiceUnavailable, "primary_catalog_unavailable", "primary catalog server is currently offline or unreachable")
 		return
 	case errors.Is(err, federation.ErrNoAuthorizedUpstream):
 		userID := ""

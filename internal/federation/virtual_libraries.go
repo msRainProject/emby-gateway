@@ -19,6 +19,7 @@ import (
 	"relay/internal/scheduler"
 	"relay/internal/storage"
 	"relay/internal/upstream"
+	"relay/internal/userstate"
 )
 
 type authorizedLibraryTarget struct {
@@ -252,7 +253,8 @@ func (s *Service) collapseAuthorizedTargets(ctx context.Context, targets []autho
 
 // resolveAuthorizedItemMappings enforces BOTH upstream-level authorization AND library-level /
 // Virtual Library access boundaries (allowed_libraries_json, library_scope_json, ignored/unmapped
-// libraries, disabled/hidden virtual libraries, and virtual library user allowlists).
+// resolveAuthorizedItemMappings resolves virtualItemID across authorized upstreams, enforcing
+// explicit per-user allowed_libraries scope when configured (no virtual library restrictions).
 func (s *Service) resolveAuthorizedItemMappings(
 	ctx context.Context,
 	userID string,
@@ -267,26 +269,13 @@ func (s *Service) resolveAuthorizedItemMappings(
 		return nil, metadata.ErrItemNotFound
 	}
 
-	vlibs, _ := s.store.ListVirtualLibraries(ctx)
-	vlibByID := make(map[string]storage.VirtualLibrary, len(vlibs))
-	for _, vl := range vlibs {
-		vlibByID[vl.ID] = vl
-	}
-	libMappings, _ := s.store.ListLibraryMappings(ctx, "", "")
-	lmByKey := make(map[string]storage.LibraryMapping, len(libMappings))
-	for _, lm := range libMappings {
-		lmByKey[lm.UpstreamID+":"+lm.UpstreamLibraryID] = lm
-	}
-
 	filtered := make([]metadata.ResolvedMapping, 0, len(mappings))
 	for _, mp := range mappings {
-		upID := mp.Authorized.Upstream.ID
 		upLibID := strings.TrimSpace(mp.Mapping.UpstreamLibraryID)
 
-		// 1. Enforce upstream & per-user allowed_libraries scope.
+		// Enforce explicit upstream / per-user allowed_libraries allowlist if configured.
 		if allowed := effectiveAllowedLibraries(mp.Authorized); allowed != nil {
 			if upLibID == "" {
-				// Empty library ID cannot be proven allowed when an explicit allowlist is configured.
 				if strings.EqualFold(mp.Mapping.ItemType, "CollectionFolder") || strings.EqualFold(mp.Mapping.ItemType, "Folder") {
 					if _, ok := allowed[mp.UpstreamItemID]; !ok {
 						continue
@@ -295,22 +284,6 @@ func (s *Service) resolveAuthorizedItemMappings(
 					continue
 				}
 			} else if _, ok := allowed[upLibID]; !ok {
-				continue
-			}
-		}
-
-		// 2. Enforce Virtual Library mapping status, enabled/hidden state, and user allowlist.
-		if upLibID != "" {
-			if lm, exists := lmByKey[upID+":"+upLibID]; exists {
-				if lm.Status != "mapped" || lm.VirtualLibraryID == nil {
-					continue
-				}
-				vl, ok := vlibByID[*lm.VirtualLibraryID]
-				if !ok || !vl.Enabled || vl.Hidden || !userAllowedForVirtualLibrary(vl, userID) {
-					continue
-				}
-			} else if upLibExists, _ := s.store.UpstreamLibraryExists(ctx, upID, upLibID); upLibExists {
-				// Discovered upstream library that has never been mapped to any Virtual Library.
 				continue
 			}
 		}
@@ -652,6 +625,8 @@ func (s *Service) queryTargetsLive(
 
 	// Single-target fast path: forward StartIndex & Limit directly so single-library virtual
 	// libraries support unlimited live pagination past 500 items without prefix truncation!
+	clientAskedMediaSources := queryRequestsField(sanitizedQ, "MediaSources")
+
 	if len(targets) == 1 {
 		q, ok, err := translateTargetQuery(targets[0], sanitizedQ)
 		if err != nil {
@@ -660,10 +635,13 @@ func (s *Service) queryTargetsLive(
 		if !ok {
 			return map[string]any{"Items": []any{}, "TotalRecordCount": 0, "StartIndex": startIndex}, nil
 		}
-		ensureFieldsInQuery(q, "ProviderIds", "OriginalTitle", "DateCreated", "PremiereDate", "SortName", "CommunityRating", "Overview")
+		ensureFieldsInQuery(q, "ProviderIds", "OriginalTitle", "DateCreated", "PremiereDate", "SortName", "CommunityRating", "Overview", "MediaSources")
 		res, err := s.fetchItemsForTarget(ctx, userID, dev, ipInfo, targets[0].AU, targets[0].UpstreamLibraryID, virtualLibraryID, userScoped, hadUserID, q)
 		if err != nil {
 			return nil, err
+		}
+		if !clientAskedMediaSources {
+			stripMediaSourcesFromResult(res)
 		}
 		if _, hasStart := res["StartIndex"]; !hasStart {
 			res["StartIndex"] = startIndex
@@ -671,9 +649,10 @@ func (s *Service) queryTargetsLive(
 		return res, nil
 	}
 
-	// Ensure ProviderIds & sorting metadata are requested from upstreams for accurate cross-upstream dedup and global sort.
+	// Ensure ProviderIds, sorting metadata & MediaSources are requested from upstreams so dedup,
+	// global sort, and quality specs are populated directly on fetch without extra probe calls.
 	perTargetQ := buildFanoutPageQuery(sanitizedQ, startIndex, limit)
-	ensureFieldsInQuery(perTargetQ, "ProviderIds", "OriginalTitle", "DateCreated", "PremiereDate", "SortName", "CommunityRating", "Overview")
+	ensureFieldsInQuery(perTargetQ, "ProviderIds", "OriginalTitle", "DateCreated", "PremiereDate", "SortName", "CommunityRating", "Overview", "MediaSources")
 
 	type activeTarget struct {
 		tgt authorizedLibraryTarget
@@ -778,11 +757,15 @@ func (s *Service) queryTargetsLive(
 	}
 
 	paged := sliceAny(merged, startIndex, limit)
-	return map[string]any{
+	out := map[string]any{
 		"Items":            paged,
 		"TotalRecordCount": totalCount,
 		"StartIndex":       startIndex,
-	}, nil
+	}
+	if !clientAskedMediaSources {
+		stripMediaSourcesFromResult(out)
+	}
+	return out, nil
 }
 
 func (s *Service) fetchItemsForTarget(
@@ -826,6 +809,7 @@ func (s *Service) fetchItemsForTarget(
 		}); err != nil {
 			return nil, err
 		}
+		userstate.StripUpstreamQueryResult(res)
 		return res, nil
 	})
 	if err != nil {
@@ -924,36 +908,31 @@ func (s *Service) evaluateItemMappingsForScheduler(
 	}
 
 	storedSources, _ := s.store.ListMediaSourcesByVirtualItemID(ctx, virtualItemID)
-	bestBitrateByUp := make(map[string]int64)
-	bestHeightByUp := make(map[string]int)
-	for _, ms := range storedSources {
-		if ms.Bitrate > bestBitrateByUp[ms.UpstreamID] {
-			bestBitrateByUp[ms.UpstreamID] = ms.Bitrate
-		}
-		if ms.Height > bestHeightByUp[ms.UpstreamID] {
-			bestHeightByUp[ms.UpstreamID] = ms.Height
-		}
-	}
+	bestRecByUp := pickBestMediaSourceByUpstream(storedSources)
 
 	now := time.Now().UTC()
 	candidates := make([]scheduler.Candidate, 0, len(mappings))
 	globalTransportMode := s.globalTransportDefaultMode(ctx)
 	for _, mp := range mappings {
-		dirElig, dirStatus := upstreamDirectRedirectHint(mp.Authorized.Upstream, globalTransportMode, now)
-		candidates = append(candidates, scheduler.Candidate{
-			Authorized:             mp.Authorized,
-			UpstreamItemID:         mp.UpstreamItemID,
-			DeviceAuth:             devAuthByAcc[mp.Authorized.Account.ID],
-			ActiveUpstreamSessions: upActive[mp.Authorized.Upstream.ID],
-			ActiveAccountSessions:  accActive[mp.Authorized.Account.ID],
-			Bitrate:                bestBitrateByUp[mp.Authorized.Upstream.ID],
-			Height:                 bestHeightByUp[mp.Authorized.Upstream.ID],
-			DirectRedirectEligible: dirElig,
-			DirectRedirectStatus:   dirStatus,
-		})
+		bestRec, hasRec := bestRecByUp[mp.Authorized.Upstream.ID]
+		var recPtr *storage.MediaSourceRecord
+		if hasRec {
+			r := bestRec
+			recPtr = &r
+		}
+		candidates = append(candidates, buildSchedulerCandidate(
+			mp.Authorized,
+			mp.UpstreamItemID,
+			devAuthByAcc[mp.Authorized.Account.ID],
+			upActive[mp.Authorized.Upstream.ID],
+			accActive[mp.Authorized.Account.ID],
+			recPtr,
+			globalTransportMode,
+			now,
+		))
 	}
 
-	dec, _ := scheduler.Select(scheduler.Policy{Mode: scheduler.ModeAuto}, candidates)
+	dec, _ := scheduler.Select(s.currentSchedulerPolicy(false), candidates)
 	evalByUp := make(map[string]scheduler.Evaluation, len(dec.Evaluations))
 	for _, ev := range dec.Evaluations {
 		evalByUp[ev.UpstreamID] = ev
@@ -1083,7 +1062,7 @@ func (s *Service) probeAlternateMediaSources(
 		if au.Upstream.ID == skipUpstreamID {
 			continue
 		}
-		if !au.Upstream.Enabled || !au.Account.Enabled || au.Account.Status == "disabled" ||
+		if !au.Upstream.Enabled || !au.Upstream.PlaybackEnabled || !au.Account.Enabled || au.Account.Status == "disabled" ||
 			!au.Permission.Enabled || !au.Permission.CanPlayback ||
 			au.Health.Status == "offline" {
 			continue
@@ -1154,11 +1133,13 @@ func (s *Service) probeAlternateMediaSources(
 			cacheKey := cache.BuildUserKey(userID, "alt_ms_probe", fmt.Sprintf("%s:%s:%s", au.Upstream.ID, au.Account.ID, virtualItemID))
 			var itemMap map[string]any
 			callAU := au
+			callStart := time.Now()
 			err := s.callWithAuthRetry(subCtx, dev, &callAU, ipInfo, func(cc upstream.CallContext) error {
 				var callErr error
 				itemMap, callErr = s.upClient.GetItem(subCtx, cc, m.UpstreamItemID, url.Values{"Fields": {"MediaSources"}})
 				return callErr
 			})
+			s.recordPrimaryAPILatency(callAU.Upstream.ID, time.Since(callStart), err)
 			if err != nil || itemMap == nil {
 				if s.cacheStore != nil {
 					s.cacheStore.Set(cacheKey, altProbeCacheEntry{failed: true}, altMediaProbeErrorTTL)
@@ -1240,7 +1221,7 @@ func (s *Service) appendAlternateMediaSources(
 	for _, mp := range authMappings {
 		au := mp.Authorized
 		if au.Permission.Enabled && au.Permission.CanPlayback &&
-			au.Upstream.Enabled && au.Account.Enabled && au.Account.Status != "disabled" &&
+			au.Upstream.Enabled && au.Upstream.PlaybackEnabled && au.Account.Enabled && au.Account.Status != "disabled" &&
 			au.Health.Status != "offline" {
 			authByPair[au.Upstream.ID+":"+mp.UpstreamItemID] = au
 		}
@@ -1502,6 +1483,40 @@ func ensureFieldsInQuery(q url.Values, required ...string) {
 		}
 	}
 	q.Set("Fields", strings.Join(ordered, ","))
+}
+
+func queryRequestsField(q url.Values, field string) bool {
+	if q == nil || field == "" {
+		return false
+	}
+	_, vals, ok := findQueryEntryCI(q, "Fields")
+	if !ok {
+		return false
+	}
+	target := strings.ToLower(strings.TrimSpace(field))
+	for _, v := range vals {
+		for _, part := range strings.Split(v, ",") {
+			if strings.ToLower(strings.TrimSpace(part)) == target {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func stripMediaSourcesFromResult(res map[string]any) {
+	if res == nil {
+		return
+	}
+	items, ok := res["Items"].([]any)
+	if !ok {
+		return
+	}
+	for _, elem := range items {
+		if m, ok := elem.(map[string]any); ok {
+			delete(m, "MediaSources")
+		}
+	}
 }
 
 func splitCSV(raw string) []string {
@@ -1852,6 +1867,7 @@ func (s *Service) queryItemsByParentMappings(
 			}); err != nil {
 				return nil, err
 			}
+			userstate.StripUpstreamQueryResult(res)
 			return res, nil
 		})
 		if err != nil {
@@ -2078,15 +2094,14 @@ func (s *Service) fetchLatestForTarget(
 				return nil, err
 			}
 		}
+		userstate.StripUpstreamUserDataMaps(res)
 		return res, nil
 	})
 	if err != nil {
 		return nil, err
 	}
 	out := cloneMapSlice(val.([]map[string]any))
-	for _, item := range out {
-		s.overlayItemUserData(ctx, userID, au.Account.AuthMode, item)
-	}
+	s.overlayItemMapsUserData(ctx, userID, out)
 	return out, nil
 }
 

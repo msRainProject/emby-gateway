@@ -13,54 +13,91 @@ var ErrQuotaExceeded = errors.New("playback quota exceeded")
 
 // ReservePlaybackSession atomically checks user, upstream, and upstream_account concurrency limits
 // inside an IMMEDIATE SQLite transaction and inserts a reserved/active playback session.
-func (s *Store) ReservePlaybackSession(ctx context.Context, sess *PlaybackSession) error {
+// A live session for the same (user, device, virtual item) is stopped first so Emby clients that
+// re-POST PlaybackInfo (SenPlayer) replace the prior reservation instead of burning quota.
+func (s *Store) ReservePlaybackSession(ctx context.Context, sess *PlaybackSession) ([]string, error) {
 	tx, err := s.writer.BeginTx(ctx, nil)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer func() { _ = tx.Rollback() }()
+
+	now := time.Now().UTC()
+	var replaced []string
+	if sess.UserID != "" && sess.DeviceID != "" && sess.VirtualItemID != "" {
+		rows, qErr := tx.QueryContext(ctx, `
+			SELECT id FROM playback_sessions
+			WHERE user_id = ? AND device_id = ? AND virtual_item_id = ?
+			  AND state IN ('reserved', 'active', 'paused')`,
+			sess.UserID, sess.DeviceID, sess.VirtualItemID)
+		if qErr != nil {
+			return nil, qErr
+		}
+		for rows.Next() {
+			var id string
+			if err := rows.Scan(&id); err != nil {
+				_ = rows.Close()
+				return nil, err
+			}
+			replaced = append(replaced, id)
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		_ = rows.Close()
+		if len(replaced) > 0 {
+			if _, err := tx.ExecContext(ctx, `
+				UPDATE playback_sessions
+				SET state = 'stopped', ended_at = COALESCE(ended_at, ?)
+				WHERE user_id = ? AND device_id = ? AND virtual_item_id = ?
+				  AND state IN ('reserved', 'active', 'paused')`,
+				now, sess.UserID, sess.DeviceID, sess.VirtualItemID); err != nil {
+				return nil, err
+			}
+		}
+	}
 
 	// Re-check all concurrency quotas atomically against active/reserved/paused sessions.
 	var userLimit, userActive int
 	if err := tx.QueryRowContext(ctx, `SELECT max_concurrent_sessions FROM users WHERE id = ?`, sess.UserID).Scan(&userLimit); err != nil {
-		return fmt.Errorf("lookup user quota: %w", err)
+		return nil, fmt.Errorf("lookup user quota: %w", err)
 	}
 	if err := tx.QueryRowContext(ctx, `
 		SELECT COUNT(1) FROM playback_sessions
 		WHERE user_id = ? AND state IN ('reserved', 'active', 'paused')`, sess.UserID).Scan(&userActive); err != nil {
-		return err
+		return nil, err
 	}
 	if userLimit > 0 && userActive >= userLimit {
-		return fmt.Errorf("user concurrency limit reached (%d/%d): %w", userActive, userLimit, ErrQuotaExceeded)
+		return nil, fmt.Errorf("user concurrency limit reached (%d/%d): %w", userActive, userLimit, ErrQuotaExceeded)
 	}
 
 	var upLimit, upActive int
 	if err := tx.QueryRowContext(ctx, `SELECT max_playback_sessions FROM upstreams WHERE id = ?`, sess.UpstreamID).Scan(&upLimit); err != nil {
-		return fmt.Errorf("lookup upstream quota: %w", err)
+		return nil, fmt.Errorf("lookup upstream quota: %w", err)
 	}
 	if err := tx.QueryRowContext(ctx, `
 		SELECT COUNT(1) FROM playback_sessions
 		WHERE upstream_id = ? AND state IN ('reserved', 'active', 'paused')`, sess.UpstreamID).Scan(&upActive); err != nil {
-		return err
+		return nil, err
 	}
 	if upLimit > 0 && upActive >= upLimit {
-		return fmt.Errorf("upstream concurrency limit reached (%d/%d): %w", upActive, upLimit, ErrQuotaExceeded)
+		return nil, fmt.Errorf("upstream concurrency limit reached (%d/%d): %w", upActive, upLimit, ErrQuotaExceeded)
 	}
 
 	var accLimit, accActive int
 	if err := tx.QueryRowContext(ctx, `SELECT max_playback_sessions FROM upstream_accounts WHERE id = ?`, sess.UpstreamAccountID).Scan(&accLimit); err != nil {
-		return fmt.Errorf("lookup account quota: %w", err)
+		return nil, fmt.Errorf("lookup account quota: %w", err)
 	}
 	if err := tx.QueryRowContext(ctx, `
 		SELECT COUNT(1) FROM playback_sessions
 		WHERE upstream_account_id = ? AND state IN ('reserved', 'active', 'paused')`, sess.UpstreamAccountID).Scan(&accActive); err != nil {
-		return err
+		return nil, err
 	}
 	if accLimit > 0 && accActive >= accLimit {
-		return fmt.Errorf("upstream account concurrency limit reached (%d/%d): %w", accActive, accLimit, ErrQuotaExceeded)
+		return nil, fmt.Errorf("upstream account concurrency limit reached (%d/%d): %w", accActive, accLimit, ErrQuotaExceeded)
 	}
 
-	now := time.Now().UTC()
 	if sess.ID == "" {
 		sess.ID = NewID()
 	}
@@ -95,9 +132,12 @@ func (s *Store) ReservePlaybackSession(ctx context.Context, sess *PlaybackSessio
 		sess.BytesSent, now, now,
 	)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return replaced, nil
 }
 
 func scanSession(row interface{ Scan(dest ...any) error }) (*PlaybackSession, error) {

@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -52,6 +54,8 @@ func (m *mockConnTracker) TotalHTTPConns() int64 {
 }
 
 type testFixture struct {
+	t                 *testing.T
+	seq               atomic.Int64
 	store             *storage.Store
 	userID            string
 	deviceID          string
@@ -144,6 +148,7 @@ func setupFixture(t *testing.T, userLimit, upstreamLimit, accountLimit int) *tes
 	}
 
 	return &testFixture{
+		t:                 t,
 		store:             store,
 		userID:            u.ID,
 		deviceID:          dev.ID,
@@ -155,17 +160,39 @@ func setupFixture(t *testing.T, userLimit, upstreamLimit, accountLimit int) *tes
 }
 
 func (f *testFixture) newSession() *storage.PlaybackSession {
+	f.t.Helper()
+	n := f.seq.Add(1)
+	ctx := context.Background()
+	upItem := fmt.Sprintf("up-item-%d", n)
+	vid, err := f.store.ResolveOrCreateVirtualItem(ctx, f.upstreamID, upItem, "lib-1", &storage.VirtualItem{
+		ItemType:     "Movie",
+		Title:        fmt.Sprintf("Test Movie %d", n),
+		RuntimeTicks: 10_000_000,
+	})
+	if err != nil {
+		f.t.Fatalf("ResolveOrCreateVirtualItem(%s): %v", upItem, err)
+	}
+	ms, err := f.store.UpsertMediaSource(ctx, &storage.MediaSourceRecord{
+		VirtualItemID:         vid,
+		UpstreamID:            f.upstreamID,
+		UpstreamItemID:        upItem,
+		UpstreamMediaSourceID: fmt.Sprintf("up-ms-%d", n),
+		Container:             "mkv",
+	})
+	if err != nil {
+		f.t.Fatalf("UpsertMediaSource(%s): %v", upItem, err)
+	}
 	return &storage.PlaybackSession{
 		UserID:                f.userID,
 		DeviceID:              f.deviceID,
-		VirtualItemID:         f.virtualItemID,
-		VirtualMediaSourceID:  f.mediaSourceID,
+		VirtualItemID:         vid,
+		VirtualMediaSourceID:  ms.ID,
 		UpstreamID:            f.upstreamID,
 		UpstreamAccountID:     f.upstreamAccountID,
-		UpstreamItemID:        "up-item-1",
-		UpstreamMediaSourceID: "up-ms-1",
+		UpstreamItemID:        upItem,
+		UpstreamMediaSourceID: fmt.Sprintf("up-ms-%d", n),
 		StreamContainer:       "mkv",
-		ItemTitle:             "Test Movie",
+		ItemTitle:             fmt.Sprintf("Test Movie %d", n),
 		RuntimeTicks:          10_000_000,
 	}
 }
@@ -198,7 +225,8 @@ func TestReserveConcurrentQuotaRace(t *testing.T) {
 				go func() {
 					defer wg.Done()
 					<-start
-					errs <- qm.Reserve(ctx, fix.newSession())
+					_, err := qm.Reserve(ctx, fix.newSession())
+					errs <- err
 				}()
 			}
 
@@ -247,7 +275,7 @@ func TestCleanupOnBootInterruptsLeftoverSessionsAndFreesQuota(t *testing.T) {
 
 	// Create 1 already-stopped session first so we confirm it stays "stopped".
 	sStopped := fix.newSession()
-	if err := qm.Reserve(ctx, sStopped); err != nil {
+	if _, err := qm.Reserve(ctx, sStopped); err != nil {
 		t.Fatalf("Reserve stopped session: %v", err)
 	}
 	if transitioned, err := qm.Release(ctx, sStopped.ID, "stopped", 1234); err != nil || !transitioned {
@@ -259,7 +287,7 @@ func TestCleanupOnBootInterruptsLeftoverSessionsAndFreesQuota(t *testing.T) {
 	sActive := fix.newSession()
 	sPaused := fix.newSession()
 	for _, s := range []*storage.PlaybackSession{sReserved, sActive, sPaused} {
-		if err := qm.Reserve(ctx, s); err != nil {
+		if _, err := qm.Reserve(ctx, s); err != nil {
 			t.Fatalf("Reserve: %v", err)
 		}
 	}
@@ -271,7 +299,7 @@ func TestCleanupOnBootInterruptsLeftoverSessionsAndFreesQuota(t *testing.T) {
 	}
 
 	// Quota should be full now.
-	if err := qm.Reserve(ctx, fix.newSession()); !errors.Is(err, storage.ErrQuotaExceeded) {
+	if _, err := qm.Reserve(ctx, fix.newSession()); !errors.Is(err, storage.ErrQuotaExceeded) {
 		t.Fatalf("expected ErrQuotaExceeded when full, got %v", err)
 	}
 
@@ -307,7 +335,7 @@ func TestCleanupOnBootInterruptsLeftoverSessionsAndFreesQuota(t *testing.T) {
 
 	// All 3 quota slots must now be free.
 	for i := 0; i < 3; i++ {
-		if err := qm.Reserve(ctx, fix.newSession()); err != nil {
+		if _, err := qm.Reserve(ctx, fix.newSession()); err != nil {
 			t.Fatalf("Reserve after boot cleanup #%d failed: %v", i+1, err)
 		}
 	}
@@ -323,7 +351,7 @@ func TestReapIdleRespectsActiveHTTPConnections(t *testing.T) {
 	sStaleStreaming := fix.newSession()
 	sFreshIdle := fix.newSession()
 	for _, s := range []*storage.PlaybackSession{sStaleIdle, sStaleStreaming, sFreshIdle} {
-		if err := qm.Reserve(ctx, s); err != nil {
+		if _, err := qm.Reserve(ctx, s); err != nil {
 			t.Fatalf("Reserve: %v", err)
 		}
 	}
@@ -414,7 +442,7 @@ func TestStartReaperExpiresIdleSessionsAndStopsOnCancel(t *testing.T) {
 	qm := quota.NewManager(fix.store, conns, 50*time.Millisecond)
 
 	sess := fix.newSession()
-	if err := qm.Reserve(ctx, sess); err != nil {
+	if _, err := qm.Reserve(ctx, sess); err != nil {
 		t.Fatalf("Reserve: %v", err)
 	}
 	if _, err := fix.store.Writer().ExecContext(ctx,
@@ -469,7 +497,7 @@ func TestSummaryLocalTrackedScopeAndCounts(t *testing.T) {
 
 	// Reserve 1 playback session that opens 3 parallel HTTP Range connections.
 	sess := fix.newSession()
-	if err := qm.Reserve(ctx, sess); err != nil {
+	if _, err := qm.Reserve(ctx, sess); err != nil {
 		t.Fatalf("Reserve: %v", err)
 	}
 	conns.Set(sess.ID, 3)
@@ -525,12 +553,12 @@ func TestHeartbeatAndReleaseEdgeCases(t *testing.T) {
 	fix := setupFixture(t, 10, 10, 10)
 	qm := quota.NewManager(fix.store, nil, 3*time.Minute)
 
-	if err := qm.Reserve(ctx, nil); err == nil {
+	if _, err := qm.Reserve(ctx, nil); err == nil {
 		t.Fatalf("expected error reserving nil session")
 	}
 
 	sess := fix.newSession()
-	if err := qm.Reserve(ctx, sess); err != nil {
+	if _, err := qm.Reserve(ctx, sess); err != nil {
 		t.Fatalf("Reserve: %v", err)
 	}
 
@@ -576,10 +604,10 @@ func TestReapIdleExpiresUnstartedReservedSessionsFaster(t *testing.T) {
 
 	sReservedZero := fix.newSession()
 	sActive := fix.newSession()
-	if err := qm.Reserve(ctx, sReservedZero); err != nil {
+	if _, err := qm.Reserve(ctx, sReservedZero); err != nil {
 		t.Fatalf("Reserve sReservedZero: %v", err)
 	}
-	if err := qm.Reserve(ctx, sActive); err != nil {
+	if _, err := qm.Reserve(ctx, sActive); err != nil {
 		t.Fatalf("Reserve sActive: %v", err)
 	}
 	if _, err := qm.Heartbeat(ctx, sActive.ID, "active", 1000, 2048); err != nil {

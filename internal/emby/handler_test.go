@@ -720,17 +720,25 @@ func TestFederationPlaybackStreamingAffinityAndLifecycle(t *testing.T) {
 		t.Fatalf("expected routing (%d) and playback (%d) audit logs", len(routingLogs), len(playbackLogs))
 	}
 
-	// 3. Quota exceeded on second concurrent PlaybackInfo (alice max_concurrent_sessions=1) -> 429 + quota_error audit
+	// 3. Repeat PlaybackInfo for the same item replaces the reserved session (SenPlayer double-POST).
 	pbReq2 := httptest.NewRequest(http.MethodPost, "/emby/Items/"+virtualItemID+"/PlaybackInfo", strings.NewReader(`{}`))
 	pbReq2.Header.Set("X-Emby-Token", aliceTok)
 	pbRec2 := httptest.NewRecorder()
 	env.router.ServeHTTP(pbRec2, pbReq2)
-	if pbRec2.Code != http.StatusTooManyRequests {
-		t.Fatalf("second PlaybackInfo status=%d, want 429 body=%s", pbRec2.Code, pbRec2.Body.String())
+	if pbRec2.Code != http.StatusOK {
+		t.Fatalf("repeat PlaybackInfo status=%d, want 200 body=%s", pbRec2.Code, pbRec2.Body.String())
 	}
-	quotaLogs, _ := env.store.ListAuditLogs(ctx, "quota_error", 5)
-	if len(quotaLogs) == 0 {
-		t.Fatalf("expected quota_error audit log on 429")
+	var pbResp2 map[string]any
+	if err := json.Unmarshal(pbRec2.Body.Bytes(), &pbResp2); err != nil {
+		t.Fatalf("decode repeat PlaybackInfo: %v", err)
+	}
+	playSessionID, _ = pbResp2["PlaySessionId"].(string)
+	mediaSources, _ = pbResp2["MediaSources"].([]any)
+	ms0, _ = mediaSources[0].(map[string]any)
+	virtualMSID, _ = ms0["Id"].(string)
+	directURL, _ = ms0["DirectStreamUrl"].(string)
+	if playSessionID == "" || !strings.HasPrefix(directURL, "/emby/Videos/"+virtualItemID+"/stream.mkv?") {
+		t.Fatalf("repeat PlaybackInfo missing session/url: id=%q url=%q", playSessionID, directURL)
 	}
 
 	// 4. Video stream Range request with bound PlaySessionId -> 206 Partial Content
@@ -970,8 +978,10 @@ func TestFederationPlaybackStreamingAffinityAndLifecycle(t *testing.T) {
 	mu.Lock()
 	gotEvents := append([]string(nil), reportedEvents...)
 	mu.Unlock()
-	if len(gotEvents) != 3 {
-		t.Fatalf("expected 3 forwarded playback events, got %v", gotEvents)
+	// With default upstream_state_sync=false, Playing and Progress are kept strictly local;
+	// only the minimal session-release /Sessions/Playing/Stopped signal is forwarded to upstream.
+	if len(gotEvents) != 1 || gotEvents[0] != "/Sessions/Playing/Stopped" {
+		t.Fatalf("expected only protocol-level /Sessions/Playing/Stopped release, got %v", gotEvents)
 	}
 }
 

@@ -62,6 +62,12 @@ func (h *Handler) invalidateFederationCache() {
 	if h.deps.Cache != nil {
 		h.deps.Cache.InvalidateAll()
 	}
+	if h.deps.Federation != nil {
+		h.deps.Federation.InvalidateSourceResolverCache()
+		if sc := h.deps.Federation.SearchCoordinator(); sc != nil {
+			sc.Health().Reset("")
+		}
+	}
 }
 
 func (h *Handler) handleListVirtualLibraries(w http.ResponseWriter, r *http.Request) {
