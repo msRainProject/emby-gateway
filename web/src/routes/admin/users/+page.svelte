@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import {
+    ArrowUpRight,
     History,
     KeyRound,
     Link2,
@@ -13,7 +14,7 @@
   import Modal from '$lib/components/Modal.svelte';
   import StatePanel from '$lib/components/StatePanel.svelte';
   import StatusBadge from '$lib/components/StatusBadge.svelte';
-  import WatchHistoryPanel from '$lib/components/WatchHistoryPanel.svelte';
+  import UserHistoryDrawer from '$lib/components/admin/UserHistoryDrawer.svelte';
   import { api } from '$lib/api';
   import { formatAuthMode, formatRelativeTime } from '$lib/format';
   import { i18n } from '$lib/i18n/index.svelte';
@@ -74,6 +75,17 @@
   );
 
   function handleUserSummaryUpdate(uid: string, summary: UserStateSummary) {
+    const existing = userItems.find((row) => row.user.id === uid)?.state_summary;
+    if (
+      existing &&
+      existing.history_count === summary.history_count &&
+      existing.played_count === summary.played_count &&
+      existing.resume_count === summary.resume_count &&
+      existing.favorites_count === summary.favorites_count &&
+      existing.last_played_at === summary.last_played_at
+    ) {
+      return;
+    }
     userItems = userItems.map((row) =>
       row.user.id === uid ? { ...row, state_summary: summary } : row
     );
@@ -355,12 +367,18 @@
             {#each userItems as row (row.user.id)}
               <tr class="hover:bg-zinc-50/70 dark:hover:bg-zinc-900/40">
                 <td class="px-4 py-3">
-                  <p class="font-medium text-zinc-950 dark:text-zinc-50">
-                    {row.user.display_name || row.user.username}
-                  </p>
-                  <p class="font-mono text-[11px] text-zinc-500 dark:text-zinc-400">
-                    @{row.user.username}
-                  </p>
+                  <a
+                    href="/admin/users/{encodeURIComponent(row.user.id)}"
+                    class="group inline-flex max-w-full flex-col text-left"
+                  >
+                    <span class="inline-flex items-center gap-1 font-medium text-zinc-950 transition-colors group-hover:underline dark:text-zinc-50">
+                      <span class="truncate">{row.user.display_name || row.user.username}</span>
+                      <ArrowUpRight class="h-3 w-3 shrink-0 text-zinc-400 opacity-0 transition-opacity group-hover:opacity-100 dark:text-zinc-500" />
+                    </span>
+                    <span class="font-mono text-[11px] text-zinc-500 dark:text-zinc-400">
+                      @{row.user.username}
+                    </span>
+                  </a>
                 </td>
                 <td class="px-4 py-3">
                   <div class="flex flex-wrap items-center gap-1.5">
@@ -442,6 +460,13 @@
                       <History class="h-3.5 w-3.5" />
                       <span>{i18n.t('users.watchHistory')}</span>
                     </button>
+                    <a
+                      href="/admin/users/{encodeURIComponent(row.user.id)}"
+                      class="btn-ghost px-2 py-1 text-xs"
+                    >
+                      <ArrowUpRight class="h-3.5 w-3.5" />
+                      <span>{i18n.t('adminUsers.openDetail')}</span>
+                    </a>
                     <button
                       type="button"
                       class="btn-secondary px-2 py-1 text-xs"
@@ -765,21 +790,10 @@
   {/if}
 </Modal>
 
-<!-- Watch History & Favorites Modal -->
-<Modal
+<!-- Watch History & Favorites Drawer -->
+<UserHistoryDrawer
   open={historyUserItem !== null}
-  title={historyUserItem
-    ? i18n.t('users.watchHistoryModalTitle', { username: historyUserItem.user.username })
-    : i18n.t('users.watchHistory')}
-  subtitle={i18n.t('users.watchHistoryModalSubtitle')}
-  maxWidth="max-w-4xl"
+  userItem={historyUserItem}
   onClose={() => (historyModalUserId = null)}
->
-  {#if historyUserItem}
-    <WatchHistoryPanel
-      mode="admin"
-      userId={historyUserItem.user.id}
-      onSummaryChange={(sum) => handleUserSummaryUpdate(historyUserItem.user.id, sum)}
-    />
-  {/if}
-</Modal>
+  onSummaryChange={handleUserSummaryUpdate}
+/>

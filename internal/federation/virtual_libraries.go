@@ -986,15 +986,19 @@ func (s *Service) globalTransportDefaultMode(ctx context.Context) string {
 	var mode string
 	if json.Unmarshal([]byte(raw), &mode) == nil {
 		mode = strings.ToLower(strings.TrimSpace(mode))
-		if mode == "auto" || mode == "redirect" || mode == "proxy" {
+		switch mode {
+		case "redirect":
+			return "direct"
+		case "auto", "direct", "proxy":
 			return mode
 		}
 	}
+
 	return "auto"
 }
 
 func upstreamDirectRedirectHint(up storage.Upstream, globalDefaultMode string, now time.Time) (bool, string) {
-	if !up.AllowDirectRedirect || up.DirectIPBound {
+	if up.DirectIPBound {
 		return false, ""
 	}
 	effMode := strings.ToLower(strings.TrimSpace(up.TransportMode))

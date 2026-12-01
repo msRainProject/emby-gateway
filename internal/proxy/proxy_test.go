@@ -1478,14 +1478,13 @@ func TestServeVideoStream_HeadDoesNotPoisonBindingAndAuthHeaderIsolation(t *test
 		t.Fatalf("expected 302 to CDN, got %d loc=%q", recClean.Code, recClean.Header().Get("Location"))
 	}
 
-	// 3. Subsequent GET carrying X-Emby-Token MUST NOT reuse the query-only binding; it detects
-	//    the CDN's 401 on forwarded X-Emby-Token and falls back smoothly to Proxy Pass (206 CDNVID)!
 	getHdr := httptest.NewRequest(http.MethodGet, "/Videos/virt/stream.mkv", nil)
 	getHdr.Header.Set("Range", "bytes=0-5")
 	getHdr.Header.Set("X-Emby-Token", "RELAY_LOCAL_USER_TOKEN_XYZ")
 	recHdr := httptest.NewRecorder()
 	fix.streamer.ServeVideoStream(recHdr, getHdr, sess, cc, "mkv")
-	if recHdr.Code != http.StatusPartialContent || recHdr.Body.String() != "CDNVID" {
-		t.Fatalf("expected seamless Proxy Pass 206 'CDNVID' when client sends X-Emby-Token, got %d body=%q", recHdr.Code, recHdr.Body.String())
+	if recHdr.Code != http.StatusFound || !strings.HasPrefix(recHdr.Header().Get("Location"), cdnSrv.URL) {
+		t.Fatalf("expected 302 to CDN for header-auth, got %d loc=%q body=%q", recHdr.Code, recHdr.Header().Get("Location"), recHdr.Body.String())
 	}
+
 }

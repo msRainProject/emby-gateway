@@ -3,20 +3,57 @@
 
 @layer base {
   :root {
-    --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "Segoe UI", Roboto, sans-serif;
+    --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display", "Inter", "Segoe UI", Roboto, sans-serif;
     --font-mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Monaco, Consolas, monospace;
     color-scheme: light;
+
+    /* Relay Personal Space Design Tokens — Light */
+    --ps-bg: #F6F7F9;
+    --ps-surface: #FFFFFF;
+    --ps-surface-subtle: #EFF1F4;
+    --ps-surface-hover: #E9ECEF;
+    --ps-text-primary: #18191B;
+    --ps-text-secondary: #777B83;
+    --ps-text-tertiary: #9BA0AA;
+    --ps-border: #E7E8EC;
+    --ps-border-strong: #D4D7DF;
+    --ps-accent: #25272B;
+    --ps-accent-hover: #141517;
+    --ps-accent-fg: #FFFFFF;
+    --ps-radius-sm: 8px;
+    --ps-radius-md: 12px;
+    --ps-radius-lg: 16px;
+    --ps-focus-ring: 0 0 0 3px rgba(37, 39, 43, 0.14);
+    --ps-poster-shadow: 0 2px 10px -2px rgba(24, 25, 27, 0.08), 0 1px 2px rgba(24, 25, 27, 0.05);
+    --ps-poster-shadow-hover: 0 16px 32px -12px rgba(24, 25, 27, 0.22), 0 4px 10px -4px rgba(24, 25, 27, 0.1);
   }
 
   .dark {
     color-scheme: dark;
+
+    /* Relay Personal Space Design Tokens — Dark */
+    --ps-bg: #101113;
+    --ps-surface: #191B1E;
+    --ps-surface-subtle: #202328;
+    --ps-surface-hover: #272B31;
+    --ps-text-primary: #F2F3F5;
+    --ps-text-secondary: #92969E;
+    --ps-text-tertiary: #6C7079;
+    --ps-border: #292C31;
+    --ps-border-strong: #393D45;
+    --ps-accent: #E4E6EA;
+    --ps-accent-hover: #FFFFFF;
+    --ps-accent-fg: #101113;
+    --ps-focus-ring: 0 0 0 3px rgba(228, 230, 234, 0.18);
+    --ps-poster-shadow: 0 4px 14px -4px rgba(0, 0, 0, 0.48), 0 1px 2px rgba(0, 0, 0, 0.32);
+    --ps-poster-shadow-hover: 0 20px 38px -14px rgba(0, 0, 0, 0.78), 0 6px 14px -4px rgba(0, 0, 0, 0.45);
   }
 
   html,
   body {
     font-family: var(--font-sans);
-    background-color: #f6f7f9;
-    color: #09090b;
+    background-color: var(--ps-bg);
+    color: var(--ps-text-primary);
     font-feature-settings: "cv02", "cv03", "cv04", "cv11";
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
@@ -24,8 +61,8 @@
 
   .dark body,
   html.dark {
-    background-color: #09090b;
-    color: #fafafa;
+    background-color: var(--ps-bg);
+    color: var(--ps-text-primary);
   }
 
   code,
@@ -321,3 +358,340 @@
 ::-webkit-scrollbar-thumb:hover {
   background: rgba(113, 113, 122, 0.45);
 }
+
+.theme-toggle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: rgb(113 113 122);
+  cursor: pointer;
+  transition: color 200ms ease;
+}
+
+.theme-toggle:hover,
+.theme-toggle:focus-visible {
+  color: rgb(24 24 27);
+}
+
+.dark .theme-toggle {
+  color: rgb(161 161 170);
+}
+
+.dark .theme-toggle:hover,
+.dark .theme-toggle:focus-visible {
+  color: rgb(244 244 245);
+}
+
+.theme-toggle svg {
+  display: block;
+  width: 16px;
+  height: 16px;
+}
+
+.theme-toggle .icon-moon {
+  display: none;
+}
+
+.dark .theme-toggle .icon-sun {
+  display: none;
+}
+
+.dark .theme-toggle .icon-moon {
+  display: block;
+}
+
+.lang-toggle {
+  display: inline-flex;
+  align-items: baseline;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: rgb(113 113 122);
+  cursor: pointer;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+  line-height: 1.65;
+  letter-spacing: 0.5px;
+  text-transform: lowercase;
+}
+
+.lang-toggle:hover,
+.lang-toggle:focus-visible {
+  color: rgb(24 24 27);
+}
+
+.dark .lang-toggle {
+  color: rgb(161 161 170);
+}
+
+.dark .lang-toggle:hover,
+.dark .lang-toggle:focus-visible {
+  color: rgb(244 244 245);
+}
+
+.lang-toggle .is-sep {
+  color: rgb(161 161 170);
+}
+
+.dark .lang-toggle .is-sep {
+  color: rgb(113 113 122);
+}
+
+.lang-toggle .is-muted {
+  font-weight: 400;
+}
+
+.lang-toggle .is-active {
+  font-weight: 600;
+  color: rgb(24 24 27);
+}
+
+.dark .lang-toggle .is-active {
+  color: rgb(250 250 250);
+}
+
+/* ============================================================================
+ * Relay Personal Space — Content-First Design System Utilities
+ * Wrapped in @layer components so Tailwind v4 utility classes (pl-*, pr-*, h-*, px-*)
+ * always override defaults cleanly.
+ * Liquid Glass is strictly reserved for navigation bars, floating toolbars,
+ * popover action menus, and slide-over sheets/dialogs.
+ * ============================================================================ */
+
+@layer components {
+.ps-shell {
+  background-color: var(--ps-bg);
+  color: var(--ps-text-primary);
+}
+
+.ps-surface {
+  background-color: var(--ps-surface);
+  border: 1px solid var(--ps-border);
+  border-radius: var(--ps-radius-md);
+}
+
+.ps-settings-group {
+  background-color: var(--ps-surface);
+  border: 1px solid var(--ps-border);
+  border-radius: var(--ps-radius-lg);
+  overflow: hidden;
+}
+
+.ps-settings-row {
+  border-bottom: 1px solid var(--ps-border);
+}
+
+.ps-settings-row:last-child {
+  border-bottom: 0;
+}
+
+.ps-glass-bar {
+  background: rgba(246, 247, 249, 0.78);
+  backdrop-filter: blur(22px) saturate(165%);
+  -webkit-backdrop-filter: blur(22px) saturate(165%);
+  border-bottom: 1px solid rgba(24, 25, 27, 0.07);
+}
+
+.dark .ps-glass-bar {
+  background: rgba(16, 17, 19, 0.76);
+  border-bottom: 1px solid rgba(255, 255, 255, 0.07);
+}
+
+.ps-glass-floating {
+  background: rgba(255, 255, 255, 0.8);
+  backdrop-filter: blur(24px) saturate(175%);
+  -webkit-backdrop-filter: blur(24px) saturate(175%);
+  border: 1px solid rgba(24, 25, 27, 0.08);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.9),
+    0 10px 30px -12px rgba(24, 25, 27, 0.16),
+    0 2px 6px -2px rgba(24, 25, 27, 0.06);
+}
+
+.dark .ps-glass-floating {
+  background: rgba(25, 27, 30, 0.78);
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.07),
+    0 14px 36px -12px rgba(0, 0, 0, 0.72),
+    0 2px 8px -2px rgba(0, 0, 0, 0.45);
+}
+
+.ps-glass-menu {
+  background: rgba(255, 255, 255, 0.9);
+  backdrop-filter: blur(24px) saturate(175%);
+  -webkit-backdrop-filter: blur(24px) saturate(175%);
+  border: 1px solid rgba(24, 25, 27, 0.1);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.95),
+    0 16px 40px -12px rgba(24, 25, 27, 0.2),
+    0 4px 12px -4px rgba(24, 25, 27, 0.08);
+}
+
+.dark .ps-glass-menu {
+  background: rgba(28, 30, 35, 0.9);
+  border: 1px solid rgba(255, 255, 255, 0.11);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.08),
+    0 20px 48px -14px rgba(0, 0, 0, 0.78),
+    0 4px 14px -4px rgba(0, 0, 0, 0.5);
+}
+
+.ps-poster-frame {
+  box-shadow: var(--ps-poster-shadow);
+  transition: transform 240ms cubic-bezier(0.22, 1, 0.36, 1), box-shadow 240ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.group:hover .ps-poster-frame {
+  transform: translateY(-2px);
+  box-shadow: var(--ps-poster-shadow-hover);
+}
+
+.ps-focus:focus-visible {
+  outline: none;
+  box-shadow: var(--ps-focus-ring);
+}
+
+.ps-btn-primary {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.4375rem;
+  height: 36px;
+  padding: 0 14px;
+  border-radius: 10px;
+  background-color: var(--ps-accent);
+  color: var(--ps-accent-fg);
+  font-size: 13px;
+  font-weight: 500;
+  border: 1px solid transparent;
+  cursor: pointer;
+  transition: background-color 140ms ease, opacity 140ms ease, transform 80ms ease;
+}
+
+.ps-btn-primary:hover:not(:disabled) {
+  background-color: var(--ps-accent-hover);
+}
+
+.ps-btn-primary:active:not(:disabled) {
+  transform: scale(0.985);
+}
+
+.ps-btn-primary:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.ps-btn-secondary {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.4375rem;
+  height: 36px;
+  padding: 0 13px;
+  border-radius: 10px;
+  background-color: var(--ps-surface);
+  color: var(--ps-text-primary);
+  font-size: 13px;
+  font-weight: 500;
+  border: 1px solid var(--ps-border);
+  cursor: pointer;
+  transition: background-color 140ms ease, border-color 140ms ease;
+}
+
+.ps-btn-secondary:hover:not(:disabled) {
+  background-color: var(--ps-surface-hover);
+  border-color: var(--ps-border-strong);
+}
+
+.ps-btn-secondary:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.ps-btn-ghost {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.375rem;
+  height: 32px;
+  padding: 0 10px;
+  border-radius: 8px;
+  color: var(--ps-text-secondary);
+  font-size: 13px;
+  font-weight: 500;
+  background: transparent;
+  cursor: pointer;
+  transition: background-color 140ms ease, color 140ms ease;
+}
+
+.ps-btn-ghost:hover:not(:disabled) {
+  background-color: var(--ps-surface-subtle);
+  color: var(--ps-text-primary);
+}
+
+.ps-btn-ghost:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.ps-input {
+  width: 100%;
+  height: 36px;
+  border-radius: 10px;
+  border: 1px solid var(--ps-border);
+  background-color: var(--ps-surface);
+  padding: 0 12px;
+  font-size: 13px;
+  color: var(--ps-text-primary);
+  transition: border-color 140ms ease, box-shadow 140ms ease;
+}
+
+.ps-input::placeholder {
+  color: var(--ps-text-tertiary);
+}
+
+.ps-input:focus {
+  outline: none;
+  border-color: var(--ps-accent);
+  box-shadow: var(--ps-focus-ring);
+}
+
+.ps-skeleton {
+  background: linear-gradient(
+    90deg,
+    var(--ps-surface-subtle) 25%,
+    var(--ps-surface-hover) 50%,
+    var(--ps-surface-subtle) 75%
+  );
+  background-size: 200% 100%;
+  animation: ps-shimmer 1.6s ease-in-out infinite;
+}
+
+@keyframes ps-shimmer {
+  0% {
+    background-position: 200% 0;
+  }
+  100% {
+    background-position: -200% 0;
+  }
+}
+
+.ps-no-scrollbar {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+
+.ps-no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+}
+

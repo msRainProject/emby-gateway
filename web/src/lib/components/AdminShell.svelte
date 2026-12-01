@@ -121,7 +121,7 @@
   </aside>
 
   <!-- Main workspace column -->
-  <div class="flex min-h-screen flex-1 flex-col lg:pl-60">
+  <div class="flex min-h-screen min-w-0 flex-1 flex-col lg:pl-60">
     <!-- Sticky Liquid Glass top toolbar -->
     <header class="glass-bar sticky top-0 z-20 flex h-14 items-center justify-between gap-2 px-4 lg:px-6">
       <div class="flex min-w-0 items-center gap-2.5">
@@ -140,7 +140,8 @@
 
       <div class="flex shrink-0 items-center gap-1.5 sm:gap-2">
         <LanguageSwitcher />
-        <ThemeSwitcher compact />
+        <ThemeSwitcher />
+
         <a
           href="/account"
           title={i18n.t('nav.accountPortal')}

@@ -17,7 +17,9 @@
   import Drawer from './Drawer.svelte';
   import StatusBadge from './StatusBadge.svelte';
   import { api, ApiError } from '$lib/api';
+
   import {
+    canonicalTransportPolicy,
     directRedirectBadgeStatus,
     directRedirectKind,
     formatAuthMode,
@@ -295,7 +297,8 @@
     ciVersion = ident.version;
     ciDeviceId = ident.device_id;
     customHeadersText = formatCustomHeadersText(u.custom_headers_json);
-    transportMode = (u.transport_mode as TransportPolicyMode) || 'inherit';
+    transportMode = canonicalTransportPolicy(u.transport_mode);
+
     allowDirectRedirect = u.allow_direct_redirect !== false;
     allowTokenRedirect = Boolean(u.allow_token_redirect);
     saveError = null;
@@ -572,14 +575,22 @@
             <select id="up-transport-mode" class="input-field text-xs" bind:value={transportMode}>
               <option value="inherit">{i18n.t('transport.modeInherit')}</option>
               <option value="auto">{i18n.t('transport.modeAuto')}</option>
-              <option value="redirect">{i18n.t('transport.modeRedirect')}</option>
               <option value="direct">{i18n.t('transport.modeDirect')}</option>
               <option value="proxy">{i18n.t('transport.modeProxy')}</option>
             </select>
-            <p class="mt-1 text-[11px] leading-relaxed text-zinc-500 dark:text-zinc-400">
-              {i18n.t('transport.modeAutoHint')}
+            <p class="mt-1.5 text-[11px] leading-relaxed text-zinc-500 dark:text-zinc-400">
+              {#if transportMode === 'direct'}
+                {i18n.t('transport.modeDirectHint')}
+              {:else if transportMode === 'proxy'}
+                {i18n.t('transport.modeProxyHint')}
+              {:else if transportMode === 'inherit'}
+                {i18n.t('transport.modeInheritHint')}
+              {:else}
+                {i18n.t('transport.modeAutoHint')}
+              {/if}
             </p>
           </div>
+
 
           <label class="flex items-start gap-2.5 rounded-xl border border-zinc-200/80 bg-zinc-50/70 p-3 text-xs dark:border-zinc-800 dark:bg-zinc-900/50">
             <input

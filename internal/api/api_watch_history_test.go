@@ -44,17 +44,25 @@ func TestWatchHistoryAPIAndPosterIsolation(t *testing.T) {
 	aliceTok, _, _ := env.authSvc.IssueToken(ctx, aliceUser.ID, nil, "web", "alice-web")
 	bobTok, _, _ := env.authSvc.IssueToken(ctx, bobUser.ID, nil, "web", "bob-web")
 
-	// Mock upstream serving distinct JPEG posters for Movie and parent Series.
+	// Mock upstream serving distinct JPEG posters and 16:9 backdrops for Movie and parent Series.
 	moviePosterBytes := []byte{0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 'J', 'F', 'I', 'F', 0x01}
 	seriesPosterBytes := []byte{0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 'J', 'F', 'I', 'F', 0x02}
+	movieBackdropBytes := []byte{0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 'J', 'F', 'I', 'F', 0x03}
+	seriesBackdropBytes := []byte{0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 'J', 'F', 'I', 'F', 0x04}
 	mockUp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/emby/Items/up-mov-1/Images/Primary":
 			w.Header().Set("Content-Type", "image/jpeg")
 			_, _ = w.Write(moviePosterBytes)
+		case "/emby/Items/up-mov-1/Images/Backdrop/0":
+			w.Header().Set("Content-Type", "image/jpeg")
+			_, _ = w.Write(movieBackdropBytes)
 		case "/emby/Items/up-ser-1/Images/Primary":
 			w.Header().Set("Content-Type", "image/jpeg")
 			_, _ = w.Write(seriesPosterBytes)
+		case "/emby/Items/up-ser-1/Images/Backdrop/0":
+			w.Header().Set("Content-Type", "image/jpeg")
+			_, _ = w.Write(seriesBackdropBytes)
 		default:
 			http.NotFound(w, r)
 		}
@@ -182,14 +190,25 @@ func TestWatchHistoryAPIAndPosterIsolation(t *testing.T) {
 		t.Fatalf("Bob accessing unauthorized movie poster must get 403, got %d", r.Code)
 	}
 
-	// 3. Alice fetches Movie poster (moviePosterBytes) & Episode poster (falls back to Series vertical cover seriesPosterBytes!).
+	// 3. Alice fetches Movie poster/backdrop & Episode poster/backdrop (falls back to Series cover/backdrop!).
 	movPosterRec := env.doJSON(http.MethodGet, "/api/v1/account/watch-history/"+movieVID+"/poster?maxWidth=300", nil, aliceTok, nil)
 	if movPosterRec.Code != http.StatusOK || !bytes.Equal(movPosterRec.Body.Bytes(), moviePosterBytes) {
 		t.Fatalf("Alice movie poster status=%d len=%d", movPosterRec.Code, movPosterRec.Body.Len())
 	}
+	movBackdropRec := env.doJSON(http.MethodGet, "/api/v1/account/watch-history/"+movieVID+"/poster?maxWidth=640&type=backdrop", nil, aliceTok, nil)
+	if movBackdropRec.Code != http.StatusOK || !bytes.Equal(movBackdropRec.Body.Bytes(), movieBackdropBytes) {
+		t.Fatalf("Alice movie backdrop status=%d len=%d", movBackdropRec.Code, movBackdropRec.Body.Len())
+	}
 	epPosterRec := env.doJSON(http.MethodGet, "/api/v1/account/watch-history/"+epVID+"/poster?maxWidth=300", nil, aliceTok, nil)
 	if epPosterRec.Code != http.StatusOK || !bytes.Equal(epPosterRec.Body.Bytes(), seriesPosterBytes) {
 		t.Fatalf("Alice episode poster should serve parent series cover: status=%d bytes=%x", epPosterRec.Code, epPosterRec.Body.Bytes())
+	}
+	epBackdropRec := env.doJSON(http.MethodGet, "/api/v1/account/watch-history/"+epVID+"/poster?maxWidth=640&type=backdrop", nil, aliceTok, nil)
+	if epBackdropRec.Code != http.StatusOK || !bytes.Equal(epBackdropRec.Body.Bytes(), seriesBackdropBytes) {
+		t.Fatalf("Alice episode backdrop should serve parent series backdrop: status=%d bytes=%x", epBackdropRec.Code, epBackdropRec.Body.Bytes())
+	}
+	if r := env.doJSON(http.MethodGet, "/api/v1/account/watch-history/"+movieVID+"/poster?type=backdrop", nil, bobTok, nil); r.Code != http.StatusForbidden {
+		t.Fatalf("Bob accessing unauthorized movie backdrop must get 403, got %d", r.Code)
 	}
 
 	// 4. Admin can view Alice's watch-history, fetch poster, mark played, toggle favorite, and delete record.

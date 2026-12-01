@@ -3057,10 +3057,9 @@ func extractRequestedMediaSourceID(query url.Values, reqBody []byte) string {
 	return ""
 }
 
-// maybeInjectClientDirectURL advertises a tokenized origin DirectStreamUrl for header-auth
-// players. CDN URLs are not advertised: SenPlayer then never returns to Relay, so a client-side
-// CDN 403/404 has no Proxy Pass fallback. CDN playback stays on the Relay URL and 302s at
-// /Videos/stream. Failures are silent: PlaybackInfo keeps the Relay-relative URL.
+// maybeInjectClientDirectURL advertises an absolute origin/CDN DirectStreamUrl so header-auth
+// players (SenPlayer/KSPlayer) open it as a fresh media request instead of following a Relay
+// 302 that would forward X-Emby-Token. Failures are silent: PlaybackInfo keeps the Relay-relative URL.
 func (s *Service) maybeInjectClientDirectURL(
 	ctx context.Context,
 	sess *storage.PlaybackSession,
@@ -3078,9 +3077,6 @@ func (s *Service) maybeInjectClientDirectURL(
 	if tm == nil {
 		return
 	}
-	if chosen.Upstream.DirectCDNDetected {
-		return
-	}
 	clientName := ""
 	if dev != nil {
 		clientName = strings.TrimSpace(dev.ClientName)
@@ -3091,7 +3087,6 @@ func (s *Service) maybeInjectClientDirectURL(
 	if mode, disabled := tm.EffectivePolicy(chosen.Upstream, clientName); disabled != "" || mode == transport.PolicyProxy {
 		return
 	}
-
 	cc, err := s.BuildCallContext(ctx, dev, chosen, ipInfo)
 	if err != nil {
 		return
@@ -3129,7 +3124,7 @@ func (s *Service) maybeInjectClientDirectURL(
 	if decErr != nil || dec == nil {
 		return
 	}
-	if dec.Mode != transport.ModeDirect {
+	if dec.Mode != transport.ModeDirect && dec.Mode != transport.ModeCDNRedirect {
 		return
 	}
 	target := strings.TrimSpace(dec.RedirectURL)
@@ -3139,9 +3134,6 @@ func (s *Service) maybeInjectClientDirectURL(
 	}
 	scheme := strings.ToLower(parsed.Scheme)
 	if scheme != "http" && scheme != "https" {
-		return
-	}
-	if parsed.User != nil {
 		return
 	}
 

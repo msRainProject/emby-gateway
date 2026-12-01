@@ -144,9 +144,9 @@ Invoke-RestMethod -Method Post -Uri "$RELAY_URL/emby/Sessions/Playing/Stopped" `
 | 上游 | 无认证头 Range | 转发 `X-Emby-Token` | Smart Auto `/Videos/stream` | 说明 |
 | --- | --- | --- | --- | --- |
 | **A**（HTTP CDN 302） | `206` | CDN 忽略额外头 | `cdn_redirect` 302 | 原有直连路径仍可用 |
-| **C / D / E**（源站 `206` + `?api_key=`） | `206` | `401`/`403` | query-auth → `direct` 302；header-auth → Proxy Pass | HTTP 302 无法剥离自定义头 |
-| **F**（跨源 VOD `?api_key=`） | `206` | `401` | 同上 | 与 C/D/E 同类冲突 |
+| **C / D / E**（源站 `206` + `?api_key=`） | `206` | `401`/`403` | `direct` 302（PlaybackInfo 下发绝对 URL） | header-auth 不再回退 Proxy |
+| **F**（跨源 VOD `?api_key=`） | `206` | `401` | `cdn_redirect` 302（PlaybackInfo 下发绝对 URL） | 与 C/D/E 同类，直链交给客户端 |
 | **B / G**（CDN 签名、无长期 `api_key`） | `206`/`200` | 目标忽略额外头 | `cdn_redirect` | 个别条目 `404`（strm 缺失）不改变协议结论 |
 
-**代码变更**：`PlaybackInfo` 在 Smart Auto 能证明 query-auth Range 成功时，把选中 `MediaSource.DirectStreamUrl`/`Path` 改写为该绝对 origin/CDN URL。SenPlayer 等 header-auth 播放器把它当新媒体请求打开，不再把 Relay 的 `X-Emby-Token` 跟到源站。`/Videos/stream` 仍保留 302 / Proxy Pass 回退。`allow_token_redirect` 仍是源站 tokenized URL 的显式 opt-in。客户端实机直连仍标 **未验证**。
+**代码变更**：`PlaybackInfo` 下发绝对 origin/CDN URL。`/Videos/stream`（含下载、HEAD、禁用客户端、显式 Proxy 策略）一律 302 直链。仅没有可用 `http(s)` Location 时才走 Proxy Pass。客户端实机直连仍标 **未验证**。
 

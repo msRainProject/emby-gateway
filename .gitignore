@@ -1,6 +1,7 @@
 # Binaries & build artifacts
 /relay
 /bin/
+/dist/
 *.exe
 *.test
 *.out

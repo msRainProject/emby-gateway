@@ -22,8 +22,9 @@ export type AuditCategory =
   | 'network_error'
   | 'quota_error';
 export type AuditLevel = 'info' | 'warn' | 'error';
-export type TransportPolicyMode = 'inherit' | 'auto' | 'redirect' | 'direct' | 'proxy';
-export type TransportDefaultMode = 'auto' | 'redirect' | 'direct' | 'proxy';
+export type TransportPolicyMode = 'inherit' | 'auto' | 'direct' | 'proxy';
+export type TransportDefaultMode = 'auto' | 'direct' | 'proxy';
+
 export type TransportRuntimeMode = 'direct' | 'cdn_redirect' | 'proxy';
 export type DirectRedirectStatus = 'supported' | 'unsupported' | 'conditional' | 'unknown' | 'failed';
 export type SchedulerDefaultMode = 'balanced' | 'quality_first' | 'speed_first' | 'primary_first';
@@ -938,4 +939,49 @@ export interface AggregatedMediaResponse {
   total: number;
   multi_source_total: number;
   quota_scope: 'local_tracked' | string;
+}
+
+// Unified Personal Space Media State Contract (adapted from existing WatchHistoryItemView API)
+export type WatchMediaSort = 'recent' | 'title' | 'year' | 'progress';
+export type WatchViewMode = 'grid' | 'list';
+export type WatchTimelineBucket = 'today' | 'yesterday' | 'this_week' | 'earlier';
+export type DeviceCategory = 'tv' | 'mobile' | 'tablet' | 'desktop' | 'web' | 'generic';
+
+export interface MediaWatchItem {
+  gatewayItemId: string;
+  title: string;
+  originalTitle?: string;
+  seriesId?: string;
+  seriesName?: string;
+  seasonNumber?: number;
+  episodeNumber?: number;
+  year?: number;
+  mediaType: string;
+  posterUrl: string | null;
+  backdropUrl: string | null;
+  positionTicks: number;
+  runtimeTicks: number;
+  playedPercentage: number;
+  played: boolean;
+  isFavorite: boolean;
+  playCount: number;
+  hasHistory: boolean;
+  lastPlayedAt: string | null;
+  favoritedAt: string | null;
+  upstreamId?: string;
+  upstreamName?: string;
+  hasPoster: boolean;
+  raw: WatchHistoryItemView;
+}
+
+export interface NormalizedAuthorizedUpstream {
+  key: string;
+  upstreamId: string;
+  name: string;
+  status: string;
+  accessMode: string;
+  canPlayback: boolean;
+  enabled: boolean;
+  latencyMs: number;
+  accountLabel: string;
 }

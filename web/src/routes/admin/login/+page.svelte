@@ -78,7 +78,8 @@
 <div class="relative flex min-h-screen flex-col items-center justify-center px-4 py-10">
   <div class="fixed top-4 right-4 z-10 flex items-center gap-2">
     <LanguageSwitcher />
-    <ThemeSwitcher compact />
+    <ThemeSwitcher />
+
   </div>
 
   <div class="w-full max-w-sm">

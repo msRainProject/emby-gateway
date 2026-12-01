@@ -20,11 +20,13 @@
     formatIPForwardStatus,
     formatQuotaScope,
     formatRelativeTime,
+    formatRuntimeTransport,
     formatTicks,
     normalizeSession,
     playbackProgressPct,
     sessionHttpConnections
   } from '$lib/format';
+
   import { i18n } from '$lib/i18n/index.svelte';
   import { toast } from '$lib/stores/toast.svelte';
   import type { DeviceListItem, SessionView } from '$lib/types';
@@ -376,7 +378,8 @@
               {#if isExpanded}
                 <div class="mt-3.5 ml-8 grid grid-cols-1 gap-px overflow-hidden rounded-xl border border-zinc-200/80 bg-zinc-200/70 sm:grid-cols-2 lg:grid-cols-4 dark:border-zinc-800 dark:bg-zinc-800">
                   {#each [
-                    { id: 'transport_mode', label: i18n.t('sessions.kvTransportMode'), value: (sess.transport_mode || 'proxy').toUpperCase().replace('_', ' ') },
+                    { id: 'transport_mode', label: i18n.t('sessions.kvTransportMode'), value: formatRuntimeTransport(sess.transport_mode) },
+
                     { id: 'transport_reason', label: i18n.t('sessions.kvTransportReason'), value: sess.transport_reason || '—' },
                     { id: 'fallback_reason', label: i18n.t('sessions.kvFallbackReason'), value: sess.fallback_reason || '—' },
                     { id: 'client_real', label: i18n.t('sessions.kvClientRealIp'), value: sess.client_real_ip },

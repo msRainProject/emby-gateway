@@ -448,7 +448,8 @@ func (h *Handler) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 	if req.TransportDefaultMode != nil {
 		norm, ok := transport.NormalizePolicyMode(*req.TransportDefaultMode, false)
 		if !ok {
-			writeError(w, http.StatusBadRequest, "invalid_transport_mode", "transport_default_mode must be auto, redirect, direct, or proxy (relay)")
+			writeError(w, http.StatusBadRequest, "invalid_transport_mode", "transport_default_mode must be auto, direct, or proxy (relay); redirect is stored as direct")
+
 			return
 		}
 		next.TransportDefaultMode = norm

@@ -8,6 +8,8 @@ import {
   setUnauthorizedHandler
 } from '$lib/api';
 import { i18n } from '$lib/i18n/index.svelte';
+import { clearMediaImageCache } from '$lib/media';
+import { accountStore } from '$lib/stores/account.svelte';
 import type { AuthResponse, User } from '$lib/types';
 
 class AuthStore {
@@ -26,6 +28,8 @@ class AuthStore {
   constructor() {
     setUnauthorizedHandler(() => {
       clearStoredAuth();
+      accountStore.reset();
+      clearMediaImageCache();
       this.user = null;
       if (typeof window !== 'undefined') {
         const path = window.location.pathname;
@@ -128,6 +132,8 @@ class AuthStore {
       // Ignore network/already-revoked logout errors
     } finally {
       clearStoredAuth();
+      accountStore.reset();
+      clearMediaImageCache();
       this.user = null;
       await goto('/admin/login', { replaceState: true });
     }

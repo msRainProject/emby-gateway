@@ -906,6 +906,7 @@ func buildValidatedUpstream(req upstreamPayload, existing *storage.Upstream) (*s
 		up.AllowAutoSchedule = true
 		up.TransportMode = transport.PolicyInherit
 		up.AllowDirectRedirect = true
+		up.AllowTokenRedirect = true
 		up.DirectRedirectStatus = transport.StatusUnknown
 	}
 
@@ -932,7 +933,8 @@ func buildValidatedUpstream(req upstreamPayload, existing *storage.Upstream) (*s
 	if req.TransportMode != nil {
 		norm, ok := transport.NormalizePolicyMode(*req.TransportMode, true)
 		if !ok {
-			return nil, errors.New("transport_mode must be inherit, auto, redirect, direct, or proxy (relay)")
+			return nil, errors.New("transport_mode must be inherit, auto, direct, or proxy (relay); redirect is stored as direct")
+
 		}
 		up.TransportMode = norm
 	} else if up.TransportMode == "" {

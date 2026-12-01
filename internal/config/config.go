@@ -80,7 +80,8 @@ type SearchConfig struct {
 }
 
 type TransportConfig struct {
-	DefaultMode     string        `yaml:"default_mode"` // auto | redirect | direct | proxy (relay)
+	DefaultMode     string        `yaml:"default_mode"` // auto | direct | proxy (relay); redirect is an alias of direct
+
 	MaxRedirectHops int           `yaml:"max_redirect_hops"`
 	ProbeMaxBytes   int64         `yaml:"probe_max_bytes"`
 	ProbeTimeout    time.Duration `yaml:"probe_timeout"`
@@ -304,11 +305,16 @@ func (c *Config) Validate() error {
 		mode = "auto"
 	}
 	switch mode {
-	case "auto", "redirect", "proxy":
+	case "auto":
 		c.Transport.DefaultMode = mode
+	case "direct", "redirect":
+		c.Transport.DefaultMode = "direct"
+	case "proxy", "relay":
+		c.Transport.DefaultMode = "proxy"
 	default:
-		return fmt.Errorf("transport.default_mode %q must be one of auto, redirect, proxy", c.Transport.DefaultMode)
+		return fmt.Errorf("transport.default_mode %q must be one of auto, direct, proxy", c.Transport.DefaultMode)
 	}
+
 	if c.Transport.MaxRedirectHops <= 0 {
 		c.Transport.MaxRedirectHops = 6
 	}

@@ -474,55 +474,90 @@ func (h *Handler) serveWatchHistoryPoster(w http.ResponseWriter, r *http.Request
 		return
 	}
 
+	imgType := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("type")))
+	isBackdrop := imgType == "backdrop"
+
 	maxWidth := 320
+	maxCap := 800
+	if isBackdrop {
+		maxWidth = 640
+		maxCap = 1280
+	}
 	if raw := strings.TrimSpace(r.URL.Query().Get("maxWidth")); raw != "" {
-		if n, err := strconv.Atoi(raw); err == nil && n >= 80 && n <= 800 {
+		if n, err := strconv.Atoi(raw); err == nil && n >= 80 && n <= maxCap {
 			maxWidth = n
 		}
 	}
 
-	// Build prioritized virtual item IDs to try for vertical cover art:
-	// - Episodes prefer their parent Series cover poster (consistent 2:3 vertical artwork), falling back to Episode Primary.
-	// - Seasons try Season Primary first, falling back to Series Primary.
-	// - Movies & Series try their own Primary poster directly.
-	tryIDs := make([]string, 0, 2)
+	type imageAttempt struct {
+		vid       string
+		imagePath string
+	}
+
+	attempts := make([]imageAttempt, 0, 3)
+	var itemType, seriesVID string
 	if h.deps.Store != nil {
 		if vi, err := h.deps.Store.GetVirtualItem(ctx, itemID); err == nil && vi != nil {
-			switch strings.ToLower(strings.TrimSpace(vi.ItemType)) {
-			case "episode":
-				if vi.SeriesVirtualID != "" {
-					tryIDs = append(tryIDs, vi.SeriesVirtualID)
-				}
-				tryIDs = append(tryIDs, itemID)
-			case "season":
-				tryIDs = append(tryIDs, itemID)
-				if vi.SeriesVirtualID != "" {
-					tryIDs = append(tryIDs, vi.SeriesVirtualID)
-				}
-			default:
-				tryIDs = append(tryIDs, itemID)
+			itemType = strings.ToLower(strings.TrimSpace(vi.ItemType))
+			seriesVID = vi.SeriesVirtualID
+		}
+	}
+
+	if isBackdrop {
+		// Prioritize genuine 16:9 Backdrop artwork; for episodes, also allow parent series backdrop
+		// and episode primary thumbnail (which Emby serves in 16:9 widescreen).
+		switch itemType {
+		case "episode":
+			if seriesVID != "" {
+				attempts = append(attempts, imageAttempt{vid: seriesVID, imagePath: "Backdrop/0"})
 			}
-		} else {
-			tryIDs = append(tryIDs, itemID)
+			attempts = append(attempts,
+				imageAttempt{vid: itemID, imagePath: "Backdrop/0"},
+				imageAttempt{vid: itemID, imagePath: "Primary"},
+			)
+		case "season":
+			if seriesVID != "" {
+				attempts = append(attempts, imageAttempt{vid: seriesVID, imagePath: "Backdrop/0"})
+			}
+			attempts = append(attempts, imageAttempt{vid: itemID, imagePath: "Backdrop/0"})
+		default:
+			attempts = append(attempts, imageAttempt{vid: itemID, imagePath: "Backdrop/0"})
 		}
 	} else {
-		tryIDs = append(tryIDs, itemID)
+		// Build prioritized virtual item IDs to try for vertical cover art:
+		// - Episodes prefer their parent Series cover poster (consistent 2:3 vertical artwork), falling back to Episode Primary.
+		// - Seasons try Season Primary first, falling back to Series Primary.
+		// - Movies & Series try their own Primary poster directly.
+		switch itemType {
+		case "episode":
+			if seriesVID != "" {
+				attempts = append(attempts, imageAttempt{vid: seriesVID, imagePath: "Primary"})
+			}
+			attempts = append(attempts, imageAttempt{vid: itemID, imagePath: "Primary"})
+		case "season":
+			attempts = append(attempts, imageAttempt{vid: itemID, imagePath: "Primary"})
+			if seriesVID != "" {
+				attempts = append(attempts, imageAttempt{vid: seriesVID, imagePath: "Primary"})
+			}
+		default:
+			attempts = append(attempts, imageAttempt{vid: itemID, imagePath: "Primary"})
+		}
 	}
 
 	ipInfo := h.resolveClientIP(r)
-	for _, vid := range tryIDs {
-		ct, data, ok := h.fetchUserScopedPoster(ctx, targetUserID, ipInfo, vid, maxWidth)
+	for _, att := range attempts {
+		ct, data, ok := h.fetchUserScopedImage(ctx, targetUserID, ipInfo, att.vid, att.imagePath, maxWidth)
 		if ok {
 			writePosterResponse(w, ct, data)
 			return
 		}
 	}
 
-	// Admin-only fallback via Library service if target user's upstream permission was removed
-	// after the item was watched. Regular users on /account/* NEVER use this path.
-	if allowAdminFallback && h.deps.Library != nil {
-		for _, vid := range tryIDs {
-			if ct, data, err := h.deps.Library.FetchMediaPoster(ctx, vid, maxWidth); err == nil && len(data) > 0 {
+	// Admin-only fallback via Library service (primary poster only) if target user's upstream permission
+	// was removed after the item was watched. Regular users on /account/* NEVER use this path.
+	if allowAdminFallback && !isBackdrop && h.deps.Library != nil {
+		for _, att := range attempts {
+			if ct, data, err := h.deps.Library.FetchMediaPoster(ctx, att.vid, maxWidth); err == nil && len(data) > 0 {
 				writePosterResponse(w, ct, data)
 				return
 			}
@@ -532,11 +567,12 @@ func (h *Handler) serveWatchHistoryPoster(w http.ResponseWriter, r *http.Request
 	writeError(w, http.StatusNotFound, "not_found", "poster unavailable")
 }
 
-func (h *Handler) fetchUserScopedPoster(
+func (h *Handler) fetchUserScopedImage(
 	ctx context.Context,
 	userID string,
 	ipInfo clientip.Info,
 	virtualItemID string,
+	imagePath string,
 	maxWidth int,
 ) (string, []byte, bool) {
 	if h.deps.Federation == nil || h.deps.UpstreamClient == nil || virtualItemID == "" {
@@ -559,7 +595,7 @@ func (h *Handler) fetchUserScopedPoster(
 		}
 		tried++
 		subCtx, cancel := context.WithTimeout(ctx, watchPosterTimeout)
-		apiPath := "/Items/" + url.PathEscape(cand.UpstreamItemID) + "/Images/Primary"
+		apiPath := "/Items/" + url.PathEscape(cand.UpstreamItemID) + "/Images/" + imagePath
 		resp, _, callErr := h.deps.UpstreamClient.OpenStream(subCtx, cand.CallContext, http.MethodGet, apiPath, q, nil)
 		if callErr != nil || resp == nil {
 			cancel()

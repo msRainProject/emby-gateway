@@ -235,13 +235,6 @@ func (m *Manager) ProbeUpstream(ctx context.Context, cc upstream.CallContext, op
 
 	extraHeaders := extractProbeHeaders(msMap)
 	cc.ExtraStreamHeaders = extraHeaders
-	if reqAuth, why := RequiresExtraAuthHeaders(extraHeaders); reqAuth {
-		report.RequiresAuthHeader = true
-		report.Status = StatusUnsupported
-		report.RecommendedMode = PolicyProxy
-		report.FallbackReason = why
-		return m.finishProbe(ctx, report, opts.PersistResult)
-	}
 
 	originURL, err := upstream.ValidateUpstreamURL(cc.Upstream.BaseURL)
 	if err != nil {
@@ -283,6 +276,7 @@ func (m *Manager) ProbeUpstream(ctx context.Context, cc upstream.CallContext, op
 	}
 
 	allowTokenRedirect := CanAllowTokenRedirect(cc.Upstream, cc.Account)
+
 	// Pick first reachable candidate. Unsafe PlaybackInfo DirectStreamUrl (token in query)
 	// is recorded then skipped so /Videos/stream* can still 302 to a client-safe CDN.
 	var startErr error
@@ -316,10 +310,6 @@ func (m *Manager) ProbeUpstream(ctx context.Context, cc upstream.CallContext, op
 				report.ContainsLongTermCred = assessment.ContainsLongTermCred
 				report.RequiresAuthHeader = assessment.RequiresAuthHeader
 				m.verifyDirectRangeTarget(probeCtx, cc, c.URL, opts.ClientUA, maxBytes, report)
-				if allowTokenRedirect && report.ContainsLongTermCred &&
-					(report.Status == StatusSupported || report.Status == StatusConditional) {
-					m.checkProbeForeignAuthHeaderCompat(probeCtx, cc, originURL, c.URL, opts.ClientUA, report)
-				}
 				return m.finishProbe(ctx, report, opts.PersistResult)
 			}
 			continue
@@ -547,7 +537,6 @@ func (m *Manager) ProbeUpstream(ctx context.Context, cc upstream.CallContext, op
 			if (report.RangeStatusCode == http.StatusPartialContent || report.RangeStatusCode == http.StatusOK) &&
 				(report.Status == StatusSupported || report.Status == StatusConditional) {
 				if allowTokenRedirect {
-					m.checkProbeForeignAuthHeaderCompat(probeCtx, cc, originURL, probeTarget, opts.ClientUA, report)
 					if report.Status != StatusConditional {
 						report.Status = StatusSupported
 						report.RecommendedMode = PolicyAuto
@@ -590,58 +579,10 @@ func (m *Manager) ProbeUpstream(ctx context.Context, cc upstream.CallContext, op
 
 	if safeDirectCandidate != nil {
 		m.verifyDirectRangeTarget(probeCtx, cc, safeDirectCandidate, opts.ClientUA, maxBytes, report)
-		if allowTokenRedirect && report.ContainsLongTermCred &&
-			(report.Status == StatusSupported || report.Status == StatusConditional) {
-			m.checkProbeForeignAuthHeaderCompat(probeCtx, cc, originURL, safeDirectCandidate, opts.ClientUA, report)
-		}
 	}
 	return m.finishProbe(ctx, report, opts.PersistResult)
 }
 
-// checkProbeForeignAuthHeaderCompat tests whether a token-carrying redirect target still serves
-// media when an Emby player forwards Relay's X-Emby-Token / X-Emby-Authorization headers across
-// an HTTP 302 redirect (simulated using a synthetic non-secret token). If the target rejects
-// forwarded auth headers with 401/403, the report is honestly downgraded to StatusConditional so
-// operators see why header-auth players (e.g. SenPlayer/mpv/FFmpeg) will auto-fallback to Proxy.
-func (m *Manager) checkProbeForeignAuthHeaderCompat(
-	ctx context.Context,
-	cc upstream.CallContext,
-	originURL *url.URL,
-	target *url.URL,
-	clientUA string,
-	report *DiagnosticReport,
-) {
-	if target == nil || report == nil {
-		return
-	}
-	for _, hdrs := range [][]string{
-		{"X-Emby-Token"},
-		{"X-Emby-Authorization"},
-	} {
-		ok, statusCode, _, _ := m.probeRedirectTargetCompat(
-			ctx,
-			cc,
-			originURL,
-			target,
-			"bytes=0-1023",
-			redirectCompatProbeMaxBytes,
-			clientUA,
-			hdrs,
-			true,
-		)
-		if !ok && (statusCode == http.StatusUnauthorized || statusCode == http.StatusForbidden) {
-			report.Status = StatusConditional
-			report.RecommendedMode = PolicyAuto
-			report.FallbackReason = fmt.Sprintf(
-				"tokenized direct URL works without auth headers (HTTP %d), but rejects forwarded client %s header (HTTP %d); Smart Auto redirects query-auth players and falls back to Proxy Pass for header-auth players",
-				report.RangeStatusCode,
-				hdrs[0],
-				statusCode,
-			)
-			return
-		}
-	}
-}
 
 // verifyDirectRangeTarget tests the candidate redirect URL with ZERO Emby auth headers and ZERO
 // cookies using a bounded 64 KiB Range request to confirm unauthenticated direct playback + Range.
@@ -695,7 +636,7 @@ func (m *Manager) verifyDirectRangeTarget(
 				report.FailureReason = ErrRedirectLoop.Error()
 				return
 			}
-			nextAssessment := InspectRedirectURLWithOptions(curr, next, false, cc.AccessToken, cc.Password, nil, false, CanAllowTokenRedirect(cc.Upstream, cc.Account))
+			nextAssessment := InspectRedirectURL(curr, next, false, cc.AccessToken, cc.Password, nil, false)
 			if !nextAssessment.Safe {
 				if nextAssessment.ContainsLongTermCred {
 					report.ContainsLongTermCred = true

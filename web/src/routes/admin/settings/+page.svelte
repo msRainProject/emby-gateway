@@ -4,8 +4,10 @@
   import CopyButton from '$lib/components/CopyButton.svelte';
   import StatePanel from '$lib/components/StatePanel.svelte';
   import { api } from '$lib/api';
-  import { parseMultilineList } from '$lib/format';
+  import { parseMultilineList, canonicalTransportDefault } from '$lib/format';
+
   import { i18n, type MessageKey } from '$lib/i18n/index.svelte';
+
   import { auth } from '$lib/stores/auth.svelte';
   import { toast } from '$lib/stores/toast.svelte';
   import type {
@@ -166,7 +168,8 @@
       publicUrl = s.public_url || '';
       trustedProxiesText = (s.trusted_proxies ?? []).join('\n');
       maskLogIps = Boolean(s.mask_log_ips);
-      transportDefaultMode = (s.transport_default_mode as TransportDefaultMode) || 'auto';
+      transportDefaultMode = canonicalTransportDefault(s.transport_default_mode);
+
       transportDisabledClientsText = (s.transport_disabled_clients ?? []).join('\n');
       schedulerDefaultMode = (s.scheduler_default_mode as SchedulerDefaultMode) || 'balanced';
       searchMaxConcurrency = s.search_max_concurrency ?? 8;
@@ -231,7 +234,8 @@
       publicUrl = updated.public_url;
       trustedProxiesText = (updated.trusted_proxies ?? []).join('\n');
       maskLogIps = updated.mask_log_ips;
-      transportDefaultMode = (updated.transport_default_mode as TransportDefaultMode) || 'auto';
+      transportDefaultMode = canonicalTransportDefault(updated.transport_default_mode);
+
       transportDisabledClientsText = (updated.transport_disabled_clients ?? []).join('\n');
       schedulerDefaultMode =
         (updated.scheduler_default_mode as SchedulerDefaultMode) || schedulerDefaultMode;
@@ -767,14 +771,20 @@
               bind:value={transportDefaultMode}
             >
               <option value="auto">{i18n.t('transport.modeAuto')}</option>
-              <option value="redirect">{i18n.t('transport.modeRedirect')}</option>
               <option value="direct">{i18n.t('transport.modeDirect')}</option>
               <option value="proxy">{i18n.t('transport.modeProxy')}</option>
             </select>
-            <p class="mt-1 text-[11px] leading-relaxed text-zinc-500 dark:text-zinc-400">
-              {i18n.t('transport.settingsDefaultHint')}
+            <p class="mt-1.5 text-[11px] leading-relaxed text-zinc-500 dark:text-zinc-400">
+              {#if transportDefaultMode === 'direct'}
+                {i18n.t('transport.modeDirectHint')}
+              {:else if transportDefaultMode === 'proxy'}
+                {i18n.t('transport.modeProxyHint')}
+              {:else}
+                {i18n.t('transport.modeAutoHint')}
+              {/if}
             </p>
           </div>
+
 
           <div>
             <label

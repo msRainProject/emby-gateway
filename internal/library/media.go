@@ -262,8 +262,7 @@ func (s *Service) assembleAggregatedMediaItem(ctx context.Context, vi storage.Vi
 		if effMode == "" || effMode == "inherit" {
 			effMode = globalMode
 		}
-		dirElig := up.AllowDirectRedirect &&
-			!up.DirectIPBound &&
+		dirElig := !up.DirectIPBound &&
 			effMode != "proxy" &&
 			(up.DirectRedirectStatus == "supported" || up.DirectRedirectStatus == "conditional") &&
 			up.DirectCheckExpiresAt != nil && up.DirectCheckExpiresAt.After(now)

@@ -1,5 +1,32 @@
 import { i18n } from './i18n/index.svelte';
-import type { SessionView, Upstream } from './types';
+import type { SessionView, TransportDefaultMode, TransportPolicyMode, Upstream } from './types';
+
+export function canonicalTransportDefault(raw: string | undefined | null): TransportDefaultMode {
+  const m = (raw || '').toLowerCase().trim();
+  if (m === 'redirect' || m === 'direct') return 'direct';
+  if (m === 'relay' || m === 'proxy') return 'proxy';
+  return 'auto';
+}
+
+export function canonicalTransportPolicy(raw: string | undefined | null): TransportPolicyMode {
+  const m = (raw || '').toLowerCase().trim();
+  if (m === 'inherit' || m === '') return 'inherit';
+  if (m === 'redirect' || m === 'direct') return 'direct';
+  if (m === 'relay' || m === 'proxy') return 'proxy';
+  if (m === 'auto') return 'auto';
+  return 'inherit';
+}
+
+export function formatRuntimeTransport(mode: string | undefined | null): string {
+  switch ((mode || 'proxy').toLowerCase()) {
+    case 'cdn_redirect':
+      return i18n.t('transport.runtimeCDN');
+    case 'direct':
+      return i18n.t('transport.runtimeDirect');
+    default:
+      return i18n.t('transport.runtimeProxy');
+  }
+}
 
 export function formatBytes(bytes: number | undefined | null): string {
   const n = Number(bytes ?? 0);

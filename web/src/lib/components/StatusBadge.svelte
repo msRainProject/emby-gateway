@@ -114,11 +114,12 @@
       case 'origin_direct':
         return { tone: 'neutral', text: i18n.t('transport.statusOriginDirect') };
       case 'cdn_redirect':
-        return { tone: 'emerald', text: 'CDN REDIRECT' };
+        return { tone: 'emerald', text: i18n.t('transport.runtimeCDN') };
       case 'direct':
-        return { tone: 'sky', text: 'DIRECT' };
+        return { tone: 'sky', text: i18n.t('transport.runtimeDirect') };
       case 'proxy':
-        return { tone: 'neutral', text: 'PROXY' };
+        return { tone: 'neutral', text: i18n.t('transport.runtimeProxy') };
+
       default:
         return {
           tone: 'neutral',

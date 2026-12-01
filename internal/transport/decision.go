@@ -9,8 +9,9 @@ import (
 )
 
 const (
-	// PolicyDirect asks Relay to 302/307 the player to a client-safe origin stream URL
-	// when unauthenticated Range proof succeeds. Never put long-term tokens in Location.
+	// PolicyDirect asks Relay to 302 the player. CDN vs origin is chosen internally
+	// and recorded on the playback session as ModeCDNRedirect or ModeDirect.
+
 	PolicyDirect = "direct"
 	// PolicyRelay is the API/UI name for streaming Proxy Pass. Canonical storage value remains PolicyProxy.
 	PolicyRelay = "relay"

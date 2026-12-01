@@ -2719,11 +2719,11 @@ func TestPlaybackInfoDoesNotAdvertiseSameOriginTokenizedURL(t *testing.T) {
 	hdrReq.Header.Set("User-Agent", "SenPlayer/6.2.3")
 	hdrRec := httptest.NewRecorder()
 	streamer.ServeVideoStream(hdrRec, hdrReq, res.Session, cc, "mkv")
-	if hdrRec.Code != http.StatusPartialContent || hdrRec.Body.String() != "ORIGIN-DIRECT-OK" {
-		t.Fatalf("header-auth stream expected proxy 206 ORIGIN-DIRECT-OK, got %d %q", hdrRec.Code, hdrRec.Body.String())
+	if hdrRec.Code != http.StatusFound {
+		t.Fatalf("header-auth stream expected origin-direct 302, got %d %q", hdrRec.Code, hdrRec.Body.String())
 	}
-	if loc := hdrRec.Header().Get("Location"); loc != "" {
-		t.Fatalf("header-auth stream must not 302 (Location=%q)", loc)
+	if loc := hdrRec.Header().Get("Location"); !strings.HasPrefix(loc, origin.URL) || !strings.Contains(loc, "api_key=") {
+		t.Fatalf("header-auth stream expected origin DirectStream Location, got %q", loc)
 	}
 }
 
@@ -2794,63 +2794,8 @@ func TestPlaybackInfoAdvertisesCrossOriginCDNURL(t *testing.T) {
 	}
 	t.Cleanup(func() { _, _ = env.sessMgr.Stop(ctx, res.Session.ID, alice.ID, 0) })
 	directURL, _ := res.Response["MediaSources"].([]any)[0].(map[string]any)["DirectStreamUrl"].(string)
-	if !strings.HasPrefix(directURL, "/emby/Videos/"+vid+"/stream") {
-		t.Fatalf("CDN DirectStreamUrl must stay on Relay so /Videos/stream can 302/proxy, got %q", directURL)
-	}
-	if strings.Contains(directURL, cdn.URL) {
-		t.Fatalf("must not advertise CDN URL in PlaybackInfo: %q", directURL)
+	if !strings.HasPrefix(directURL, cdn.URL) {
+		t.Fatalf("expected CDN DirectStreamUrl advertised in PlaybackInfo, got %q", directURL)
 	}
 }
 
-func TestPlaybackInfoKeepsRelayURLWhenTokenRedirectDisabled(t *testing.T) {
-	const upToken = "ORIGIN_NO_INJECT_TOKEN"
-	env := newTestEnv(t)
-	ctx := context.Background()
-
-	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		path := strings.TrimPrefix(r.URL.Path, "/emby")
-		switch {
-		case strings.Contains(path, "/PlaybackInfo"):
-			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"MediaSources": []map[string]any{{"Id": "ms-off", "Container": "mkv"}},
-			})
-		case strings.Contains(path, "/stream"):
-			if r.Header.Get("X-Emby-Token") != upToken && r.URL.Query().Get("api_key") != upToken {
-				w.WriteHeader(http.StatusUnauthorized)
-				return
-			}
-			w.Header().Set("Content-Type", "video/x-matroska")
-			w.Header().Set("Content-Range", "bytes 0-3/4")
-			w.WriteHeader(http.StatusPartialContent)
-			_, _ = w.Write([]byte("DATA"))
-		default:
-			http.NotFound(w, r)
-		}
-	}))
-	t.Cleanup(origin.Close)
-
-	alice, dev := env.createUserAndDevice(t, "alice-no-inject", "dev-no-inject")
-	up, _ := env.createAuthorizedUpstream(t, alice, "NoTokenRedirect", origin.URL, 10, "alice", "", upToken, "up-u-off")
-	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	tm := transport.NewManager(env.store, env.upClient, config.Default().Transport, nil, logger)
-	tm.SetAllowPrivateRedirectTargetsForTest(true)
-	env.svc.SetTransportManager(tm)
-
-	vid, err := env.store.ResolveOrCreateVirtualItem(ctx, up.ID, "up-mov-off", "", &storage.VirtualItem{ItemType: "Movie", Title: "No Inject"})
-	if err != nil {
-		t.Fatalf("ResolveOrCreateVirtualItem: %v", err)
-	}
-	res, err := env.svc.ResolvePlayback(ctx, alice.ID, dev, clientip.Info{ClientRealIP: "198.51.100.21"}, vid, nil, nil, "/emby")
-	if err != nil {
-		t.Fatalf("ResolvePlayback: %v", err)
-	}
-	t.Cleanup(func() { _, _ = env.sessMgr.Stop(ctx, res.Session.ID, alice.ID, 0) })
-	directURL, _ := res.Response["MediaSources"].([]any)[0].(map[string]any)["DirectStreamUrl"].(string)
-	if !strings.HasPrefix(directURL, "/emby/Videos/"+vid+"/stream") {
-		t.Fatalf("without allow_token_redirect DirectStreamUrl must stay on Relay, got %q", directURL)
-	}
-	if strings.Contains(directURL, upToken) {
-		t.Fatalf("leaked upstream token in DirectStreamUrl: %q", directURL)
-	}
-}

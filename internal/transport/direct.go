@@ -216,40 +216,18 @@ func (m *Manager) probeRedirectTargetCompat(
 	}
 }
 
-// checkTokenRedirectClientCompat verifies that a token-carrying cross-origin redirect target
-// (e.g. VOD endpoints carrying ?api_key= via allow_token_redirect) tolerates the Emby auth headers
-// present on the incoming player request. Query-only clients (no auth headers) pass without probing.
+// checkTokenRedirectClientCompat is kept for call sites. Tokenized CDN/origin 302s are handed
+// to the player; header-auth clients get an absolute DirectStreamUrl from PlaybackInfo instead
+// of being forced through Proxy Pass.
 func (m *Manager) checkTokenRedirectClientCompat(
-	ctx context.Context,
-	originURL *url.URL,
-	req ResolveStreamRequest,
-	target *url.URL,
+	_ context.Context,
+	_ *url.URL,
+	_ ResolveStreamRequest,
+	_ *url.URL,
 ) (bool, string) {
-	authHeaderNames := ClientAuthHeaderNames(req.ClientHeaders)
-	if len(authHeaderNames) == 0 || target == nil {
-		return true, ""
-	}
-	clientUA := strings.TrimSpace(req.ClientHeaders.Get("User-Agent"))
-	cacheKey := buildCompatCacheKey(req.CallContext.Upstream.ID, target.Host, authHeaderNames, clientUA, true)
-	if entry, ok := m.lookupCompatCache(cacheKey); ok {
-		return entry.compatible, entry.reason
-	}
-	ok, _, reason, transient := m.probeRedirectTargetCompat(
-		ctx,
-		req.CallContext,
-		originURL,
-		target,
-		"bytes=0-1023",
-		redirectCompatProbeMaxBytes,
-		clientUA,
-		authHeaderNames,
-		true,
-	)
-	if !transient {
-		m.storeCompatCache(cacheKey, ok, reason)
-	}
-	return ok, reason
+	return true, ""
 }
+
 
 // buildTokenOriginDirectURL prepares a same-origin stream URL for personal allow_token_redirect
 // mode by removing any password/secret params and ensuring the upstream AccessToken is present
@@ -290,10 +268,9 @@ func buildTokenOriginDirectURL(originURL, currURL *url.URL, accessToken, passwor
 }
 
 // tryOriginDirect considers an origin URL for client handoff after an authenticated stream
-// request has already returned media. By default credentials are stripped and unauthenticated
-// Range proof is required; when allow_token_redirect is opted in, api_key is preserved and
-// verified with a bounded Range GET mirroring any Emby auth headers & User-Agent the client
-// carries so players never hit 401/403 after following a 302.
+// request has already returned media. Credentials are stripped unless allow_token_redirect
+// is on for this upstream; Range proof is headerless so SenPlayer's Relay token is not
+// forwarded. UA is still sent so Lavf/origin UA policies can fall back to Proxy Pass.
 func (m *Manager) tryOriginDirect(
 	ctx context.Context,
 	originURL *url.URL,
@@ -367,12 +344,8 @@ func (m *Manager) tryOriginDirect(
 		}
 	}
 
-	authHeaderNames := ClientAuthHeaderNames(req.ClientHeaders)
 	clientUA := strings.TrimSpace(req.ClientHeaders.Get("User-Agent"))
-	cacheKey := buildCompatCacheKey(cc.Upstream.ID, candidate.Host, authHeaderNames, clientUA, allowTokenRedirect)
-	// Fast-path cached incompatibility so repeated seeks in Smart Auto avoid re-probing a known
-	// auth-header/UA conflict on every Range request. Positive origin proof is always verified live
-	// for the current candidate URL (except when cached as a session RedirectBinding).
+	cacheKey := buildCompatCacheKey(cc.Upstream.ID, candidate.Host, nil, clientUA, allowTokenRedirect)
 	if entry, ok := m.lookupCompatCache(cacheKey); ok && !entry.compatible {
 		return nil, entry.reason
 	}
@@ -385,7 +358,7 @@ func (m *Manager) tryOriginDirect(
 		probeRangeHeader,
 		originDirectProbeMaxBytes,
 		clientUA,
-		authHeaderNames,
+		nil,
 		allowTokenRedirect,
 	)
 	if !ok {

@@ -80,6 +80,21 @@ func testCallContext(up storage.Upstream) upstream.CallContext {
 	}
 }
 
+func TestNormalizePolicyModeMergesRedirectIntoDirect(t *testing.T) {
+	got, ok := transport.NormalizePolicyMode(transport.PolicyRedirect, false)
+	if !ok || got != transport.PolicyDirect {
+		t.Fatalf("redirect should canonicalize to direct, got %q ok=%v", got, ok)
+	}
+	got, ok = transport.NormalizePolicyMode(transport.PolicyDirect, true)
+	if !ok || got != transport.PolicyDirect {
+		t.Fatalf("direct should stay direct, got %q ok=%v", got, ok)
+	}
+	got, ok = transport.NormalizePolicyMode(transport.PolicyRelay, false)
+	if !ok || got != transport.PolicyProxy {
+		t.Fatalf("relay should canonicalize to proxy, got %q ok=%v", got, ok)
+	}
+}
+
 func TestInspectRedirectURLSecurityInvariants(t *testing.T) {
 	originHTTPS, _ := url.Parse("https://emby.example.com")
 	originHTTP, _ := url.Parse("http://emby.example.com")
@@ -1421,17 +1436,14 @@ func TestTokenRedirectAuthHeaderClashAutoFallbackAndHonestProbe(t *testing.T) {
 		cc := testCallContext(up)
 		cc.AccessToken = upToken
 
-		// 1. ProbeUpstream must honestly downgrade to StatusConditional when forwarded X-Emby-Token fails.
 		rep, _, err := mgr.ProbeUpstream(context.Background(), cc, transport.ProbeOptions{PersistResult: false})
 		if err != nil {
 			t.Fatalf("ProbeUpstream: %v", err)
 		}
-		if rep.Status != transport.StatusConditional || rep.RecommendedMode != transport.PolicyAuto || !rep.ServerRedirectReady {
-			t.Fatalf("expected conditional/auto/server_ready=true, got %+v", rep)
+		if rep.Status != transport.StatusSupported || rep.RecommendedMode != transport.PolicyAuto || !rep.ServerRedirectReady {
+			t.Fatalf("expected supported/auto/server_ready=true, got %+v", rep)
 		}
-		if !strings.Contains(rep.FallbackReason, "X-Emby-Token") {
-			t.Fatalf("expected FallbackReason to name X-Emby-Token, got %q", rep.FallbackReason)
-		}
+
 
 		// 2. Query-only client (no auth headers, allowed UA) gets 302 ModeDirect in BOTH auto and redirect modes!
 		for _, mode := range []string{transport.PolicyAuto, transport.PolicyRedirect} {
@@ -1452,8 +1464,6 @@ func TestTokenRedirectAuthHeaderClashAutoFallbackAndHonestProbe(t *testing.T) {
 			}
 		}
 
-		// 3. Header-auth client (X-Emby-Token) in Smart Auto seamlessly falls back to Proxy Pass reusing OpenResponse,
-		//    never leaks the user's real Relay token, and caches the conflict for subsequent seeks!
 		compatProbeHits.Store(0)
 		for attempt := 1; attempt <= 2; attempt++ {
 			dec, err := mgr.ResolveStream(context.Background(), transport.ResolveStreamRequest{
@@ -1470,25 +1480,17 @@ func TestTokenRedirectAuthHeaderClashAutoFallbackAndHonestProbe(t *testing.T) {
 			if err != nil {
 				t.Fatalf("ResolveStream(auto, header-auth, attempt=%d): %v", attempt, err)
 			}
-			if dec.Mode != transport.ModeProxy || dec.OpenResponse == nil {
-				t.Fatalf("attempt %d: expected ModeProxy with OpenResponse, got %+v", attempt, dec)
-			}
-			_ = dec.OpenResponse.Body.Close()
-			if !strings.Contains(dec.FallbackReason, "X-Emby-Token") {
-				t.Fatalf("attempt %d: expected FallbackReason mentioning X-Emby-Token, got %q", attempt, dec.FallbackReason)
+			if dec.Mode != transport.ModeDirect || !strings.Contains(dec.RedirectURL, "api_key="+upToken) {
+				t.Fatalf("attempt %d: expected ModeDirect 302, got %+v", attempt, dec)
 			}
 		}
 		if leakedRelayToken.Load() {
 			t.Fatalf("SECURITY VIOLATION: real Relay local token was forwarded to upstream")
 		}
-		if compatProbeHits.Load() != 1 {
-			t.Fatalf("expected compat cache to avoid re-probing on 2nd seek, got %d compat hits", compatProbeHits.Load())
-		}
 
-		// 4. Header-auth client in explicit PolicyRedirect fails honestly with ErrDirectRedirectUnsupported.
 		ccRedir := cc
 		ccRedir.Upstream.TransportMode = transport.PolicyRedirect
-		_, err = mgr.ResolveStream(context.Background(), transport.ResolveStreamRequest{
+		decRedir, err := mgr.ResolveStream(context.Background(), transport.ResolveStreamRequest{
 			Session:     &storage.PlaybackSession{ID: "ps-redir-hdr", UpstreamID: up.ID, UpstreamItemID: "item-hdr", StreamContainer: "mkv"},
 			CallContext: ccRedir,
 			Method:      http.MethodGet,
@@ -1499,9 +1501,10 @@ func TestTokenRedirectAuthHeaderClashAutoFallbackAndHonestProbe(t *testing.T) {
 				"X-Emby-Token": {relayToken},
 			},
 		})
-		if !errors.Is(err, transport.ErrDirectRedirectUnsupported) {
-			t.Fatalf("expected ErrDirectRedirectUnsupported in redirect mode on header clash, got %v", err)
+		if err != nil || decRedir.Mode != transport.ModeDirect {
+			t.Fatalf("expected ModeDirect in redirect mode for header-auth, got %+v err=%v", decRedir, err)
 		}
+
 
 		// 5. Disallowed player UA (e.g. Lavf on ChilledMelon) falls back to Proxy Pass in Smart Auto.
 		decUA, err := mgr.ResolveStream(context.Background(), transport.ResolveStreamRequest{
@@ -1578,14 +1581,14 @@ func TestTokenRedirectAuthHeaderClashAutoFallbackAndHonestProbe(t *testing.T) {
 		cc := testCallContext(up)
 		cc.AccessToken = upToken
 
-		// ProbeUpstream detects X-Emby-Token 401 -> StatusConditional.
 		rep, _, err := mgr.ProbeUpstream(context.Background(), cc, transport.ProbeOptions{ItemID: "item-uhd", PersistResult: false})
 		if err != nil {
 			t.Fatalf("ProbeUpstream(uhd): %v", err)
 		}
-		if rep.Status != transport.StatusConditional || !rep.HasCDNRedirect || !rep.ServerRedirectReady {
-			t.Fatalf("expected conditional CDN probe for UHD pattern, got %+v", rep)
+		if rep.Status != transport.StatusSupported || !rep.HasCDNRedirect || !rep.ServerRedirectReady {
+			t.Fatalf("expected supported CDN probe for UHD pattern, got %+v", rep)
 		}
+
 
 		// HEAD must NOT fabricate a same-origin redirect!
 		decHead, err := mgr.ResolveStream(context.Background(), transport.ResolveStreamRequest{
@@ -1631,33 +1634,28 @@ func TestTokenRedirectAuthHeaderClashAutoFallbackAndHonestProbe(t *testing.T) {
 			t.Fatalf("expected cdn_redirect when target tolerates X-Emby-Authorization, got dec=%+v err=%v", decAuthOnly, err)
 		}
 
-		// X-Emby-Token GET -> compat probe detects 401 -> Smart Auto falls back cleanly to Proxy Pass (cached on 2nd call)!
 		cdnProbeHits.Store(0)
-		for i := 0; i < 2; i++ {
-			decTok, err := mgr.ResolveStream(context.Background(), transport.ResolveStreamRequest{
-				Session:     &storage.PlaybackSession{ID: "ps-uhd-t", UpstreamID: up.ID, UpstreamItemID: "item-uhd", StreamContainer: "mkv"},
-				CallContext: cc,
-				Method:      http.MethodGet,
-				Container:   "mkv",
-				ClientHeaders: http.Header{
-					"User-Agent":   {"SenPlayer/6.2.3"},
-					"X-Emby-Token": {relayToken},
-				},
-			})
-			if err != nil || decTok.Mode != transport.ModeProxy {
-				t.Fatalf("attempt %d: expected Smart Auto proxy fallback on X-Emby-Token clash, got dec=%+v err=%v", i, decTok, err)
-			}
-			if !strings.Contains(decTok.FallbackReason, "X-Emby-Token") {
-				t.Fatalf("attempt %d: expected FallbackReason naming X-Emby-Token, got %q", i, decTok.FallbackReason)
-			}
+		decTok, err := mgr.ResolveStream(context.Background(), transport.ResolveStreamRequest{
+			Session:     &storage.PlaybackSession{ID: "ps-uhd-t", UpstreamID: up.ID, UpstreamItemID: "item-uhd", StreamContainer: "mkv"},
+			CallContext: cc,
+			Method:      http.MethodGet,
+			Container:   "mkv",
+			ClientHeaders: http.Header{
+				"User-Agent":   {"SenPlayer/6.2.3"},
+				"X-Emby-Token": {relayToken},
+			},
+		})
+		if err != nil || decTok.Mode != transport.ModeCDNRedirect {
+			t.Fatalf("expected cdn_redirect for header-auth UHD, got dec=%+v err=%v", decTok, err)
 		}
-		if cdnProbeHits.Load() != 1 {
-			t.Fatalf("expected 1 cached compat probe hit on CDN, got %d", cdnProbeHits.Load())
+		if cdnProbeHits.Load() != 0 {
+			t.Fatalf("header-auth 302 must not probe CDN with forwarded token, got %d hits", cdnProbeHits.Load())
 		}
 		if leakedRelayToken.Load() {
 			t.Fatalf("SECURITY VIOLATION: real Relay local token leaked to CDN")
 		}
 	})
+
 
 	t.Run("308 Permanent Redirect normalizes to 302 Found for players", func(t *testing.T) {
 		cdnSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

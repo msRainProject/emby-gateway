@@ -377,7 +377,7 @@ export const api = {
   fetchUserWatchPoster: async (
     userId: string,
     itemId: string,
-    maxWidth = 320,
+    maxWidth = 400,
     signal?: AbortSignal
   ): Promise<string | null> => {
     const token = getStoredToken();
@@ -385,6 +385,27 @@ export const api = {
     try {
       const res = await fetch(
         `/api/v1/users/${encodeURIComponent(userId)}/watch-history/${encodeURIComponent(itemId)}/poster?maxWidth=${maxWidth}`,
+        { headers: { Authorization: `Bearer ${token}` }, signal }
+      );
+      if (!res.ok) return null;
+      const blob = await res.blob();
+      if (!blob || blob.size === 0) return null;
+      return URL.createObjectURL(blob);
+    } catch {
+      return null;
+    }
+  },
+  fetchUserWatchBackdrop: async (
+    userId: string,
+    itemId: string,
+    maxWidth = 720,
+    signal?: AbortSignal
+  ): Promise<string | null> => {
+    const token = getStoredToken();
+    if (!token) return null;
+    try {
+      const res = await fetch(
+        `/api/v1/users/${encodeURIComponent(userId)}/watch-history/${encodeURIComponent(itemId)}/poster?maxWidth=${maxWidth}&type=backdrop`,
         { headers: { Authorization: `Bearer ${token}` }, signal }
       );
       if (!res.ok) return null;
@@ -490,7 +511,7 @@ export const api = {
     request<void>(`/account/watch-history/${encodeURIComponent(itemId)}`, { method: 'DELETE' }),
   fetchAccountWatchPoster: async (
     itemId: string,
-    maxWidth = 320,
+    maxWidth = 400,
     signal?: AbortSignal
   ): Promise<string | null> => {
     const token = getStoredToken();
@@ -498,6 +519,26 @@ export const api = {
     try {
       const res = await fetch(
         `/api/v1/account/watch-history/${encodeURIComponent(itemId)}/poster?maxWidth=${maxWidth}`,
+        { headers: { Authorization: `Bearer ${token}` }, signal }
+      );
+      if (!res.ok) return null;
+      const blob = await res.blob();
+      if (!blob || blob.size === 0) return null;
+      return URL.createObjectURL(blob);
+    } catch {
+      return null;
+    }
+  },
+  fetchAccountWatchBackdrop: async (
+    itemId: string,
+    maxWidth = 720,
+    signal?: AbortSignal
+  ): Promise<string | null> => {
+    const token = getStoredToken();
+    if (!token) return null;
+    try {
+      const res = await fetch(
+        `/api/v1/account/watch-history/${encodeURIComponent(itemId)}/poster?maxWidth=${maxWidth}&type=backdrop`,
         { headers: { Authorization: `Bearer ${token}` }, signal }
       );
       if (!res.ok) return null;

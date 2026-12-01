@@ -176,15 +176,18 @@ func NewHandler(deps Deps) *Handler {
 
 	serverName := strings.TrimSpace(deps.Config.Server.ServerName)
 	if serverName == "" {
-		serverName = "Relay Gateway"
+		serverName = "Relay"
 	}
 
 	defaultTransportMode := strings.ToLower(strings.TrimSpace(deps.Config.Transport.DefaultMode))
-	if defaultTransportMode == "" {
+	if norm, ok := transport.NormalizePolicyMode(defaultTransportMode, false); ok {
+		defaultTransportMode = norm
+	} else {
 		defaultTransportMode = transport.PolicyAuto
 	}
 	disabledClients := make([]string, len(deps.Config.Transport.DisabledClients))
 	copy(disabledClients, deps.Config.Transport.DisabledClients)
+
 
 	defaultSchedulerMode := "balanced"
 	if norm, ok := normalizeSchedulerDefaultMode(deps.Config.Scheduler.Mode); ok {
